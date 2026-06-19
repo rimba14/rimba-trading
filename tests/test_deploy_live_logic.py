@@ -26,7 +26,7 @@ class TestDeployLive(unittest.TestCase):
                                mock_makedirs, mock_check_output):
 
         # Setup mocks
-        mock_check_output.return_value = b"test_hash"
+        mock_check_output.side_effect = [b"", b"test_hash"]
         mock_getpid.return_value = 1234
 
         # Mock legacy processes
@@ -60,7 +60,8 @@ class TestDeployLive(unittest.TestCase):
         deploy_live.main()
 
         # Verify Phase 1 (Git handshake)
-        mock_check_output.assert_called_with(["git", "rev-parse", "HEAD"])
+        mock_check_output.assert_any_call(['git', 'status', '--porcelain'])
+        mock_check_output.assert_any_call(["git", "rev-parse", "HEAD"])
         mock_file_open.assert_called_with("C:/Sentinel_Project/data/active_git_hash.txt", "w")
         mock_file_open().write.assert_called_with("test_hash")
 
