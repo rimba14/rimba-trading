@@ -1308,6 +1308,93 @@ def calculate_micro_price(bid: float, ask: float, bid_vol: float, ask_vol: float
     if total_vol <= 0: return (bid + ask) / 2.0
     return (bid * ask_vol + ask * bid_vol) / total_vol
 
+
+def _is_crypto(symbol: str) -> bool:
+    crypto_keywords = ["BTC", "ETH", "SOL", "XRP", "ADA", "DOT", "LINK", "AVAX", "LTC", "BCH", "TRX", "DOGE"]
+    return any(k in symbol.upper() for k in crypto_keywords)
+
+
+def _calculate_sl_dist_price(tick, micro_price: float, current_atr: float, multiplier: float) -> float:
+    spread = tick.ask - tick.bid
+    spread_buffer = spread * 1.5
+    sl_dist_price = current_atr * multiplier
+    if sl_dist_price <= 0:
+        sl_dist_price = (micro_price * 0.005) + spread_buffer
+    return sl_dist_price
+
+
+def _apply_target_vol_scaling(symbol: str, lot: float, current_atr: float, volume_step: float) -> float:
+    try:
+        from agents.risk_agent import calculate_volatility_scalar
+        vol_scalar = calculate_volatility_scalar(symbol, current_atr)
+        scaled_lot = lot * vol_scalar
+        scaled_lot = math.floor(scaled_lot / volume_step) * volume_step
+        logger.info(
+            f"[{symbol}] [TARGET_VOL_SCALING] vol_scalar={vol_scalar:.4f} (current_ATR={current_atr:.5f}) | "
+            f"Lot scaled: {lot:.2f} -> {scaled_lot:.2f}"
+        )
+        return scaled_lot
+    except Exception as e:
+        logger.warning(f"[{symbol}] Target Volatility scaling failed: {e}")
+        return lot
+
+
+def _get_edge_decay_multiplier(symbol: str) -> Optional[float]:
+    edge_decay_mult = 1.0
+    state_file = "oracle_cache/edge_decay_state.json"
+    try:
+        if not os.path.exists(state_file):
+            logger.warning(f"[DECAY_SRE_WARN] Telemetry cache {state_file} is missing! Enforcing conservative fallback (0.5x risk scaling).")
+            return 0.5
+
+        with open(state_file, "r", encoding="utf-8") as fh:
+            state_data = json.load(fh)
+        global_status = state_data.get("global_status", "NORMAL")
+        if global_status == "SOFT_BREACH":
+            logger.warning(f"[{symbol}] SOFT_BREACH detected in SRE Edge Decay Sentinel. Scaling down position size by 0.5x.")
+            return 0.5
+        elif global_status == "HARD_BREACH":
+            logger.critical(f"[{symbol}] HARD_BREACH detected in SRE Edge Decay Sentinel. Freezing execution.")
+            return None
+    except Exception as e:
+        logger.warning(f"[DECAY_SRE_WARN] Telemetry cache {state_file} could not be read or is corrupted ({e})! Enforcing conservative fallback (0.5x risk scaling).")
+        return 0.5
+    return edge_decay_mult
+
+
+def _apply_health_scaling(symbol: str, lot: float, volume_step: float) -> Optional[float]:
+    try:
+        config = load_risk_config()
+        health_mult = config.get("health_size_multiplier", 1.0)
+        if health_mult <= 0.0:
+            logger.critical(f"[{symbol}] HEALTH_FREEZE: health_size_multiplier is {health_mult}. Freezing execution.")
+            return None
+
+        scaled_by_health = lot * health_mult
+        scaled_by_health = math.floor(scaled_by_health / volume_step) * volume_step
+        logger.info(
+            f"[{symbol}] [HEALTH_SCALING] health_size_multiplier={health_mult} | "
+            f"Lot scaled: {lot:.4f} -> {scaled_by_health:.4f}"
+        )
+        return scaled_by_health
+    except Exception as e:
+        logger.warning(f"[{symbol}] Failed applying health_size_multiplier: {e}")
+        return lot
+
+
+def _apply_dynamic_fractional_scaling(symbol: str, lot: float, acc, info, active_kelly_fraction: float) -> float:
+    if lot < info.volume_min and acc.equity < 10000:
+        half_kelly_lot = lot * (0.5 / active_kelly_fraction)
+        half_kelly_lot = math.floor(half_kelly_lot / info.volume_step) * info.volume_step
+        logger.info(f"[{symbol}] [DYNAMIC SCALING] Unclamped lot {lot:.4f} < {info.volume_min}. Stepping up multiplier from {active_kelly_fraction}x to 0.5x Half-Kelly. New Lot: {half_kelly_lot:.4f}")
+        lot = half_kelly_lot
+        if lot < info.volume_min:
+            logger.warning(f"[{symbol}] CAPITAL_CONSTRAINT_WARNING: Lot still < {info.volume_min} after Half-Kelly step-up. Clamping to {info.volume_min}.")
+            setattr(acc, 'capital_constraint_warning', True)
+            lot = info.volume_min
+    return lot
+
+
 def calculate_kelly_lot(symbol, conviction, acc=None):
     info = mt5.symbol_info(symbol)
     tick = mt5.symbol_info_tick(symbol)
@@ -1324,27 +1411,16 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
     q = 1.0 - p
     f_star = p - (q / 1.5)
     
-    crypto_keywords = ["BTC", "ETH", "SOL", "XRP", "ADA", "DOT", "LINK", "AVAX", "LTC", "BCH", "TRX", "DOGE"]
-    is_crypto = any(k in symbol.upper() for k in crypto_keywords)
+    is_crypto = _is_crypto(symbol)
     active_kelly_fraction = 0.15 if is_crypto else KELLY_FRACTION
     
     f_final = min(max(0, f_star * active_kelly_fraction), 0.02 if is_crypto else HARD_RISK_CAP) 
     risk_usd = acc.equity * f_final
     
     # â”€â”€ v25.0: Align Sizing SL with Execution SL (D1 Structural ATR) â”€â”€
-    direction = "BUY" if conviction > 0.5 else "SELL"
     current_atr = calculate_structural_atr_d1(symbol, period=14)
     multiplier = get_structural_multiplier(symbol)
-
-    spread = tick.ask - tick.bid
-    spread_buffer = spread * 1.5
-
-    # Unify to D1 Structural ATR strictly
-    sl_dist_price = current_atr * multiplier
-    
-    # Fallback if ATR is 0
-    if sl_dist_price <= 0:
-        sl_dist_price = (micro_price * 0.005) + spread_buffer # Default 0.5%
+    sl_dist_price = _calculate_sl_dist_price(tick, micro_price, current_atr, multiplier)
         
     # â”€â”€ v26.1: ATR-Adjusted Position Sizing â”€â”€
     sl_dist_points = sl_dist_price / (info.point + 1e-12)
@@ -1362,61 +1438,19 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
     lot = min(kelly_lot, atr_adjusted_lot)
     
     # Directive 2: Target Volatility position sizing scaling
-    try:
-        from agents.risk_agent import calculate_volatility_scalar
-        vol_scalar = calculate_volatility_scalar(symbol, current_atr)
-        scaled_lot = lot * vol_scalar
-        # Align with volume_step
-        scaled_lot = math.floor(scaled_lot / info.volume_step) * info.volume_step
-        logger.info(
-            f"[{symbol}] [TARGET_VOL_SCALING] vol_scalar={vol_scalar:.4f} (current_ATR={current_atr:.5f}) | "
-            f"Lot scaled: {lot:.2f} -> {scaled_lot:.2f}"
-        )
-        lot = scaled_lot
-    except Exception as e:
-        logger.warning(f"[{symbol}] Target Volatility scaling failed: {e}")
+    lot = _apply_target_vol_scaling(symbol, lot, current_atr, info.volume_step)
         
     # --- EDGE DECAY SENTINEL SIZING HOOK (v31.2) ---
-    edge_decay_mult = 1.0
-    state_file = "oracle_cache/edge_decay_state.json"
-    try:
-        if not os.path.exists(state_file):
-            logger.warning(f"[DECAY_SRE_WARN] Telemetry cache {state_file} is missing! Enforcing conservative fallback (0.5x risk scaling).")
-            edge_decay_mult = 0.5
-        else:
-            with open(state_file, "r", encoding="utf-8") as fh:
-                state_data = json.load(fh)
-            global_status = state_data.get("global_status", "NORMAL")
-            if global_status == "SOFT_BREACH":
-                logger.warning(f"[{symbol}] SOFT_BREACH detected in SRE Edge Decay Sentinel. Scaling down position size by 0.5x.")
-                edge_decay_mult = 0.5
-            elif global_status == "HARD_BREACH":
-                logger.critical(f"[{symbol}] HARD_BREACH detected in SRE Edge Decay Sentinel. Freezing execution.")
-                return 0.0
-    except Exception as e:
-        logger.warning(f"[DECAY_SRE_WARN] Telemetry cache {state_file} could not be read or is corrupted ({e})! Enforcing conservative fallback (0.5x risk scaling).")
-        edge_decay_mult = 0.5
-
+    edge_decay_mult = _get_edge_decay_multiplier(symbol)
+    if edge_decay_mult is None:
+        return 0.0
     lot = lot * edge_decay_mult
     # -----------------------------------------------
         
     # Scale lot by health_size_multiplier from dynamic_risk_params.json
-    try:
-        config = load_risk_config()
-        health_mult = config.get("health_size_multiplier", 1.0)
-        if health_mult <= 0.0:
-            logger.critical(f"[{symbol}] HEALTH_FREEZE: health_size_multiplier is {health_mult}. Freezing execution.")
-            return 0.0
-        
-        scaled_by_health = lot * health_mult
-        scaled_by_health = math.floor(scaled_by_health / info.volume_step) * info.volume_step
-        logger.info(
-            f"[{symbol}] [HEALTH_SCALING] health_size_multiplier={health_mult} | "
-            f"Lot scaled: {lot:.4f} -> {scaled_by_health:.4f}"
-        )
-        lot = scaled_by_health
-    except Exception as e:
-        logger.warning(f"[{symbol}] Failed applying health_size_multiplier: {e}")
+    lot = _apply_health_scaling(symbol, lot, info.volume_step)
+    if lot is None:
+        return 0.0
         
     logger.info(f"[{symbol}] DEBUG LOT: Balance={acc.balance:.2f} | MaxRisk=${max_dollar_risk:.2f} | KellyLot={kelly_lot} | AtrLot={atr_adjusted_lot} | FinalLot={lot}")
 
@@ -1431,15 +1465,7 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
     )
 
     # Implement Dynamic Fractional Scaling (The Fix)
-    if lot < info.volume_min and acc.equity < 10000:
-        half_kelly_lot = lot * (0.5 / active_kelly_fraction)
-        half_kelly_lot = math.floor(half_kelly_lot / info.volume_step) * info.volume_step
-        logger.info(f"[{symbol}] [DYNAMIC SCALING] Unclamped lot {lot:.4f} < {info.volume_min}. Stepping up multiplier from {active_kelly_fraction}x to 0.5x Half-Kelly. New Lot: {half_kelly_lot:.4f}")
-        lot = half_kelly_lot
-        if lot < info.volume_min:
-            logger.warning(f"[{symbol}] CAPITAL_CONSTRAINT_WARNING: Lot still < {info.volume_min} after Half-Kelly step-up. Clamping to {info.volume_min}.")
-            setattr(acc, 'capital_constraint_warning', True)
-            lot = info.volume_min
+    lot = _apply_dynamic_fractional_scaling(symbol, lot, acc, info, active_kelly_fraction)
 
     # Directive Omega: Rule 1.1 - Small Account Floor Sizing Veto
     if lot < info.volume_min:
