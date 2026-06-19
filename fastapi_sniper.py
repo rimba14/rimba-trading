@@ -35,6 +35,37 @@ from constants import AGENT_SIGNATURE
 from capital_wall import CapitalWall, TradeRejected
 
 risk_session = requests.Session()
+
+# Global ArcticDB Handle Cache
+_GLOBAL_ARCTIC_STORE = None
+_GLOBAL_ORACLE_LIB = None
+
+def _get_oracle_lib():
+    """
+    Retrieves and caches the ArcticDB 'oracle_cache' library.
+    Ensures a single connection is reused across the execution node.
+    """
+    global _GLOBAL_ARCTIC_STORE, _GLOBAL_ORACLE_LIB
+    if _GLOBAL_ORACLE_LIB is not None:
+        return _GLOBAL_ORACLE_LIB
+
+    try:
+        from arcticdb import Arctic
+        if _GLOBAL_ARCTIC_STORE is None:
+            _GLOBAL_ARCTIC_STORE = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
+
+        if _GLOBAL_ARCTIC_STORE.has_library("oracle_cache"):
+            _GLOBAL_ORACLE_LIB = _GLOBAL_ARCTIC_STORE["oracle_cache"]
+        else:
+            # Attempt to create if missing (though typically pre-provisioned)
+            _GLOBAL_ARCTIC_STORE.create_library("oracle_cache")
+            _GLOBAL_ORACLE_LIB = _GLOBAL_ARCTIC_STORE["oracle_cache"]
+
+        return _GLOBAL_ORACLE_LIB
+    except Exception as e:
+        logger.error(f"Critical failure connecting to ArcticDB Oracle Cache: {e}")
+        return None
+
 # Load constitution/config
 sys.path.append(r"C:\Sentinel_Project")
 from sentinel_config import (
@@ -507,9 +538,8 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
     # v30.20-CCM Epistemic Gating Verification Matrix Circuit Breaker
     try:
         from monitor_sentinel import verify_regime_matrix_integrity, ArcticDBClientWrapper
-        from arcticdb import Arctic
-        store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-        db_client = ArcticDBClientWrapper(store)
+        lib = _get_oracle_lib()
+        db_client = ArcticDBClientWrapper(_GLOBAL_ARCTIC_STORE)
         if not verify_regime_matrix_integrity(db_client, signal.symbol):
             logger.warning(f"[{signal.symbol}] Regime transition matrix condition number > 15.0. Clamping Epistemic Entry Gate to risk-off (0.95).")
             target_gate = max(target_gate, 0.95)
@@ -1123,10 +1153,10 @@ async def run_composite_preflight_checklist(
     # Point 10: Regime Probability Minimum (Rule 3.3)
     hmm_prob = 1.0
     try:
-        from arcticdb import Arctic
-        store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-        row = store["oracle_cache"].read(f"{symbol}_hmm").data.iloc[-1]
-        hmm_prob = float(row["prob"])
+        lib = _get_oracle_lib()
+        if lib:
+            row = lib.read(f"{symbol}_hmm").data.iloc[-1]
+            hmm_prob = float(row["prob"])
     except:
         pass
     sym_upper = symbol.upper()
@@ -1629,59 +1659,52 @@ def verify_execution_signature(ticket: int):
     else:
         logger.warning(f"[POST-EXEC AUDIT] No matching deal found for ticket #{ticket} to audit signature.")
 
-def get_timesfm_sl_distance(symbol, direction, entry_price, current_atr):
-    timesfm_valid = False
-    p10 = None
-    p90 = None
-    try:
-        from arcticdb import Arctic
-        store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-        if store.has_library("oracle_cache"):
-            lib = store["oracle_cache"]
-            key = f"{symbol}_timesfm"
-            if lib.has_symbol(key):
-                item = lib.read(key)
-                if item is not None and not item.data.empty:
-                    data = item.data.iloc[-1]
-                    p10_val = float(data["p10"])
-                    p90_val = float(data["p90"])
-                    timestamp_val = float(data["timestamp"])
-                    
-                    # Stale Check: older than 4 hours (14400 seconds)
-                    from datetime import datetime, timezone
-                    import time
-                    current_time = datetime.now(timezone.utc).timestamp()
-                    age = current_time - timestamp_val
-                    if age <= 14400:
-                        # Boundary Breach Check
-                        if direction == "BUY" and entry_price >= p10_val:
-                            timesfm_valid = True
-                            p10 = p10_val
-                            p90 = p90_val
-                        elif direction == "SELL" and entry_price <= p90_val:
-                            timesfm_valid = True
-                            p10 = p10_val
-                            p90 = p90_val
-                        else:
-                            logger.warning(f"[{symbol}] TimesFM Boundary Breach Check FAILED: entry_price={entry_price:.5f}, p10={p10_val:.5f}, p90={p90_val:.5f}")
-                    else:
-                        logger.warning(f"[{symbol}] TimesFM Cache Stale: age={age:.1f}s > 14400s")
-    except Exception as e:
-        logger.warning(f"[{symbol}] Failed to retrieve/validate TimesFM boundaries: {e}")
+def get_timesfm_sl_distance(symbol: str, direction: str, entry_price: float, current_atr: float) -> Tuple[float, bool]:
+    """
+    Calculates Stop Loss distance based on TimesFM prediction boundaries.
+    v31.0: Refactored for low-latency cache retrieval and early-exit validation.
+    """
+    lib = _get_oracle_lib()
+    key = f"{symbol}_timesfm"
 
     constitutional_sl_distance = current_atr * get_structural_multiplier(symbol)
 
-    if timesfm_valid:
-        raw_dist = abs(entry_price - p10) if direction == "BUY" else abs(p90 - entry_price)
-        if raw_dist < constitutional_sl_distance:
-            logger.warning(f"[{symbol}] SRE WARNING: TimesFM compression {raw_dist:.5f} < ATR Floor {constitutional_sl_distance:.5f}. Enforcing Structural Floor.")
-        dist = max(raw_dist, constitutional_sl_distance)
-        logger.info(f"[{symbol}] TimesFM SL active: distance={dist:.5f} (Floor protected)")
-        return dist, True
-    else:
-        dist = constitutional_sl_distance
-        logger.warning(f"[{symbol}] Coherence Protection Engaged: Fallback ATR SL active: distance={dist:.5f}")
-        return dist, False
+    # 1. Fetch from ArcticDB
+    try:
+        if lib and lib.has_symbol(key):
+            item = lib.read(key)
+            if item is not None and not item.data.empty:
+                data = item.data.iloc[-1]
+                p10_val = float(data["p10"])
+                p90_val = float(data["p90"])
+                timestamp_val = float(data["timestamp"])
+
+                # 2. Staleness Check (4-hour limit)
+                age = datetime.now(timezone.utc).timestamp() - timestamp_val
+                if age > 14400:
+                    logger.warning(f"[{symbol}] TimesFM Cache Stale: age={age:.1f}s > 14400s")
+                    return constitutional_sl_distance, False
+
+                # 3. Boundary Breach Verification
+                is_valid = (direction == "BUY" and entry_price >= p10_val) or (direction == "SELL" and entry_price <= p90_val)
+                if not is_valid:
+                    logger.warning(f"[{symbol}] TimesFM Boundary Breach: entry={entry_price:.5f}, p10={p10_val:.5f}, p90={p90_val:.5f}")
+                    return constitutional_sl_distance, False
+
+                # 4. Calculate Distance & Enforce Floor
+                raw_dist = abs(entry_price - p10_val) if direction == "BUY" else abs(p90_val - entry_price)
+                if raw_dist < constitutional_sl_distance:
+                    logger.warning(f"[{symbol}] SRE WARNING: TimesFM compression {raw_dist:.5f} < ATR Floor {constitutional_sl_distance:.5f}.")
+
+                final_dist = max(raw_dist, constitutional_sl_distance)
+                logger.info(f"[{symbol}] TimesFM SL active: distance={final_dist:.5f}")
+                return final_dist, True
+    except Exception as e:
+        logger.warning(f"[{symbol}] TimesFM retrieval failed: {e}")
+
+    # Fallback to structural ATR
+    logger.warning(f"[{symbol}] Coherence Protection: Fallback ATR SL active: {constitutional_sl_distance:.5f}")
+    return constitutional_sl_distance, False
 
 async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_features=None):
     pass
@@ -1908,9 +1931,8 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                                 active_regime = alpha_features.get('regime')
                                 if not active_regime:
                                     try:
-                                        from arcticdb import Arctic
-                                        store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-                                        row = store["oracle_cache"].read(f"{pos.symbol}_meta").data.iloc[-1]
+                                        lib = _get_oracle_lib()
+                                        row = lib.read(f"{pos.symbol}_meta").data.iloc[-1]
                                         active_regime = str(row["wasserstein_state"]).upper()
                                     except Exception:
                                         active_regime = "TRENDING"
@@ -1958,10 +1980,10 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
         # Fetch Hawkes Intensity from ArcticDB cache
         hawkes_intensity = 0.0
         try:
-            from arcticdb import Arctic
-            store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-            row = store["oracle_cache"].read(f"{symbol}_meta").data.iloc[-1]
-            hawkes_intensity = float(row.get("hawkes_intensity", 0.0))
+            lib = _get_oracle_lib()
+            if lib:
+                row = lib.read(f"{symbol}_meta").data.iloc[-1]
+                hawkes_intensity = float(row.get("hawkes_intensity", 0.0))
         except Exception:
             pass
 
@@ -2100,9 +2122,8 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                     active_regime = alpha_features.get('regime')
                     if not active_regime:
                         try:
-                            from arcticdb import Arctic
-                            store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-                            row = store["oracle_cache"].read(f"{pos.symbol}_meta").data.iloc[-1]
+                            lib = _get_oracle_lib()
+                            row = lib.read(f"{pos.symbol}_meta").data.iloc[-1]
                             active_regime = str(row["wasserstein_state"]).upper()
                         except Exception:
                             active_regime = "TRENDING"
