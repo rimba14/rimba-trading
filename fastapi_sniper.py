@@ -23,7 +23,7 @@ if sys.stderr.encoding != 'utf-8':
 
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Set
 from fastapi import FastAPI, Request, HTTPException, Header, Depends
 from pydantic import BaseModel
 import uvicorn
@@ -871,30 +871,35 @@ MACRO_BLACKOUT_TIERS = {
     "LTCUSD": 18.0,
 }
 
+def _get_currencies_to_check(sym_upper: str) -> Set[str]:
+    """Extracts relevant currencies for macro event checking based on symbol type (expects uppercased symbol)."""
+    currencies = set()
+    
+    # 1. Parse/Split currencies (EURUSD -> EUR, USD)
+    metals = {"XAUUSD", "XAGUSD", "GOLD", "SILVER"}
+    if any(m in sym_upper for m in metals):
+        currencies.add("USD")
+    elif len(sym_upper) == 6 and not any(c.isdigit() for c in sym_upper):
+        currencies.add(sym_upper[:3])
+        currencies.add(sym_upper[3:])
+    else:
+        # Default index/crypto mapping
+        if any(idx in sym_upper for idx in ["NAS100", "US30", "SP500", "SPX500", "US2000", "BTC", "ETH", "SOL", "XRP"]):
+            currencies.add("USD")
+        elif "GER40" in sym_upper:
+            currencies.add("EUR")
+        else:
+            currencies.add("USD")
+    return currencies
+
 def is_wall5_macro_blackout(symbol: str) -> Tuple[bool, str]:
     """
     Directive Omega: Wall 5 / Ex-Ante Macro Shield (Rule 5).
     Enforces dynamic Liquidity-Tiered Blackout gates for G8 basket.
     """
     sym_upper = symbol.upper()
-    currencies_to_check = set()
-    
-    # 1. Parse/Split currencies (EURUSD -> EUR, USD)
-    metals = {"XAUUSD", "XAGUSD", "GOLD", "SILVER"}
-    if any(m in sym_upper for m in metals):
-        currencies_to_check.add("USD")
-    elif len(sym_upper) == 6 and not any(c.isdigit() for c in sym_upper):
-        currencies_to_check.add(sym_upper[:3])
-        currencies_to_check.add(sym_upper[3:])
-    else:
-        # Default index/crypto mapping
-        if any(idx in sym_upper for idx in ["NAS100", "US30", "SP500", "SPX500", "US2000", "BTC", "ETH", "SOL", "XRP"]):
-            currencies_to_check.add("USD")
-        elif "GER40" in sym_upper:
-            currencies_to_check.add("EUR")
-        else:
-            currencies_to_check.add("USD")
-            
+    currencies_to_check = _get_currencies_to_check(sym_upper)
+
     # 2. Determine liquidity-tiered blackout horizon (Rule 5)
     blackout_hours = MACRO_BLACKOUT_TIERS.get(sym_upper, 24.0) # Tier 3 defaults to 24.0 hours
             
