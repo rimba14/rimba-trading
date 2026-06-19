@@ -58,8 +58,12 @@ def test_calculate_kelly_lot_size_sl_zero():
     lots = te.calculate_kelly_lot_size(0.6, 10000.0, 0.0, 1.0, 0.00001, 0.00001)
     assert lots == 0.0
 
+def test_calculate_kelly_lot_size_sl_negative():
+    lots = te.calculate_kelly_lot_size(0.6, 10000.0, -0.01, 1.0, 0.00001, 0.00001)
+    assert lots == 0.0
+
 def test_calculate_kelly_lot_size_low_p():
-    # p = 0.4. Should use 1.0 - 0.4 = 0.6
+    # p = 0.4. Standard Kelly (b=1.5): 0.4 - (0.6/1.5) = 0.4 - 0.4 = 0.0
     with patch('agents.trade_executor_mcp.get_dynamic_risk_params') as mock_get_params:
         mock_get_params.return_value = {
             "epistemic_gate": 0.82,
@@ -75,8 +79,7 @@ def test_calculate_kelly_lot_size_low_p():
             tick_size=0.00001,
             point=0.00001
         )
-        # Should be same as p=0.6
-        assert pytest.approx(lots) == 0.2
+        assert pytest.approx(lots, abs=1e-12) == 0.0
 
 def test_calculate_kelly_lot_size_max_risk_cap():
     # Force f_star to be very high to test capping
@@ -152,3 +155,66 @@ def test_calculate_kelly_lot_size_math_variation():
             point=0.0001
         )
         assert pytest.approx(lots) == 2.0
+
+def test_calculate_kelly_lot_size_p_05():
+    with patch('agents.trade_executor_mcp.get_dynamic_risk_params') as mock_get_params:
+        mock_get_params.return_value = {"kelly_fraction": 0.25}
+        # p=0.5 -> p_val=0.5, q_val=0.5, b=1.5
+        # f_star = 0.5 - (0.5/1.5) = 0.1666...
+        # f_star *= 0.25 = 0.04166...
+        # Capped at 0.02
+        lots = te.calculate_kelly_lot_size(0.5, 10000.0, 0.01, 1.0, 0.00001, 0.00001)
+        # risk_dollars = 10000 * 0.02 = 200
+        # point_val = 1.0
+        # lots = 200 / (1000 * 1.0) = 0.2
+        assert pytest.approx(lots) == 0.2
+
+def test_calculate_kelly_lot_size_extreme_p():
+    with patch('agents.trade_executor_mcp.get_dynamic_risk_params') as mock_get_params:
+        mock_get_params.return_value = {"kelly_fraction": 0.25}
+
+        # p=1.0
+        lots_1 = te.calculate_kelly_lot_size(1.0, 10000.0, 0.01, 1.0, 0.00001, 0.00001)
+        assert pytest.approx(lots_1) == 0.2
+
+        # p=0.0
+        lots_0 = te.calculate_kelly_lot_size(0.0, 10000.0, 0.01, 1.0, 0.00001, 0.00001)
+        assert lots_0 == 0.0
+
+def test_calculate_kelly_lot_size_zero_equity():
+    with patch('agents.trade_executor_mcp.get_dynamic_risk_params') as mock_get_params:
+        mock_get_params.return_value = {"kelly_fraction": 0.25}
+        lots = te.calculate_kelly_lot_size(0.8, 0.0, 0.01, 1.0, 0.00001, 0.00001)
+        assert lots == 0.0
+
+def test_calculate_kelly_lot_size_negative_equity():
+    with patch('agents.trade_executor_mcp.get_dynamic_risk_params') as mock_get_params:
+        mock_get_params.return_value = {"kelly_fraction": 0.25}
+        lots = te.calculate_kelly_lot_size(0.8, -10000.0, 0.01, 1.0, 0.00001, 0.00001)
+        assert lots == 0.0
+
+def test_calculate_kelly_lot_size_zero_kelly_fraction():
+    with patch('agents.trade_executor_mcp.get_dynamic_risk_params') as mock_get_params:
+        mock_get_params.return_value = {"kelly_fraction": 0.0}
+        lots = te.calculate_kelly_lot_size(0.8, 10000.0, 0.01, 1.0, 0.00001, 0.00001)
+        assert lots == 0.0
+
+def test_calculate_kelly_lot_size_tiny_sl():
+    with patch('agents.trade_executor_mcp.get_dynamic_risk_params') as mock_get_params:
+        mock_get_params.return_value = {"kelly_fraction": 0.25}
+        # sl_points = 0.00001 (1 point)
+        lots = te.calculate_kelly_lot_size(0.8, 10000.0, 0.00001, 1.0, 0.00001, 0.00001)
+        # risk_dollars = 200
+        # point_val = 1.0
+        # lots = 200 / (1 * 1.0) = 200
+        assert pytest.approx(lots) == 200.0
+
+def test_calculate_kelly_lot_size_huge_sl():
+    with patch('agents.trade_executor_mcp.get_dynamic_risk_params') as mock_get_params:
+        mock_get_params.return_value = {"kelly_fraction": 0.25}
+        # sl_points = 1.0 (100000 points)
+        lots = te.calculate_kelly_lot_size(0.8, 10000.0, 1.0, 1.0, 0.00001, 0.00001)
+        # risk_dollars = 200
+        # point_val = 1.0
+        # lots = 200 / (100000 * 1.0) = 0.002
+        assert pytest.approx(lots) == 0.002
