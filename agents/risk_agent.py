@@ -72,7 +72,8 @@ def check_upcoming_tier1_events(symbol: str, threshold_hours: float = 24.0) -> T
 
 def parse_base_quote(symbol: str) -> Tuple[str, str]:
     """Parses base and quote currencies of the symbol with robust suffix cleaning."""
-    sym = symbol.upper().replace(".M", "").replace(".R", "").replace(".T", "").split("-")[0]
+    # Strip any trailing suffix starting with a dot (like .m, .hk, .f) or hyphen
+    sym = symbol.upper().split(".")[0].split("-")[0]
     
     # Metal custom overrides
     if sym in ["XAUUSD", "GOLD"]:
