@@ -1,7 +1,8 @@
 import unittest
-from unittest.mock import MagicMock, patch, mock_open
+from unittest.mock import MagicMock, patch, mock_open, call
 import sys
 import os
+import subprocess
 
 # Mock MetaTrader5 before importing deploy_live
 mock_mt5 = MagicMock()
@@ -14,30 +15,18 @@ class TestDeployLive(unittest.TestCase):
     @patch("deploy_live.subprocess.check_output")
     @patch("deploy_live.os.makedirs")
     @patch("builtins.open", new_callable=mock_open)
-    @patch("deploy_live.psutil.process_iter")
-    @patch("deploy_live.os.getpid")
     @patch("deploy_live.subprocess.run")
     @patch("deploy_live.mt5")
     @patch("deploy_live.subprocess.Popen")
     @patch("deploy_live.time.sleep")
     @patch("deploy_live.sys.exit")
     def test_main_success_flow(self, mock_exit, mock_sleep, mock_popen, mock_mt5_in_module,
-                               mock_run, mock_getpid, mock_process_iter, mock_file_open,
-                               mock_makedirs, mock_check_output):
+                               mock_run, mock_file_open, mock_makedirs, mock_check_output):
 
         # Setup mocks
         mock_check_output.return_value = b"test_hash"
-        mock_getpid.return_value = 1234
 
-        # Mock legacy processes
-        proc1 = MagicMock()
-        proc1.pid = 5678
-        proc1.info = {'cmdline': ['python', 'sentinel_slow_loop.py']}
-        proc1.name.return_value = "python"
-
-        mock_process_iter.return_value = [proc1]
-
-        # Mock self-cert success
+        # Mock self-cert success and wmic success
         mock_run.return_value = MagicMock(returncode=0)
 
         # Mock MT5
@@ -52,8 +41,6 @@ class TestDeployLive(unittest.TestCase):
         mock_popen.return_value = MagicMock(pid=999)
 
         # We need to break the infinite loop in main
-        # The loop is while True: time.sleep(1)
-        # We can make sleep raise an exception to exit the loop
         mock_sleep.side_effect = [None, KeyboardInterrupt]
 
         # Run main
@@ -64,19 +51,23 @@ class TestDeployLive(unittest.TestCase):
         mock_file_open.assert_called_with("C:/Sentinel_Project/data/active_git_hash.txt", "w")
         mock_file_open().write.assert_called_with("test_hash")
 
-        # Verify Phase 2 (Purge)
-        proc1.kill.assert_called_once()
+        # Verify Phase 1 (Purge - now uses subprocess.run)
+        daemons = ["sentinel_slow_loop", "chat_gemma", "hermes_orchestrator", "profit_manager", "fastapi_sniper", "risk_agent"]
+        expected_calls = [
+            call(["wmic", "process", "where", f"commandline like '%{d}%'", "delete"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for d in daemons
+        ]
+        mock_run.assert_has_calls(expected_calls, any_order=True)
 
-        # Verify Phase 3 (Self-cert)
-        mock_run.assert_called()
-        self.assertEqual(mock_run.call_args[0][0][1], "self_cert.py")
+        # Verify Phase 2 (Self-cert)
+        self.assertTrue(any("self_cert.py" in str(c) for c in mock_run.call_args_list))
 
-        # Verify Phase 4 (MT5)
+        # Verify Phase 3 (MT5)
         mock_mt5_in_module.initialize.assert_called_once()
         mock_mt5_in_module.account_info.assert_called_once()
         mock_mt5_in_module.shutdown.assert_called_once()
 
-        # Verify Phase 5 (Ignition)
+        # Verify Phase 4 (Ignition)
         self.assertEqual(mock_popen.call_count, 4)
 
         # Verify termination on KeyboardInterrupt
