@@ -102,8 +102,9 @@ def create_vantage_env(df: pd.DataFrame, observer_window: int = 20):
     # 3. Define the DataFeed (Standardized v18.6)
     # Pipe TimesFM, Kronos, and HMM into the observer
     features = []
+    excluded_cols = {'date', 'open', 'high', 'low', 'close', 'volume'}
     for col in df.columns:
-        if col not in ['date', 'open', 'high', 'low', 'close', 'volume']:
+        if col not in excluded_cols:
             features.append(Stream.source(df[col], dtype="float").rename(col))
             
     feed = DataFeed(features)
