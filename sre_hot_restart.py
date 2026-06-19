@@ -25,14 +25,15 @@ def run_hot_restart():
         mt5.shutdown()
         
         killed_processes = []
+        TARGET_SCRIPTS = ('chat_gemma.py', 'sentinel_slow_loop.py', 'fastapi_sniper', 'profit_manager', 'macro_calendar')
         for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
             try:
-                cmdline = " ".join(proc.info['cmdline']) if proc.info['cmdline'] else ""
-                if "python" in proc.info['name'].lower() and any(x in cmdline for x in [
-                    'chat_gemma.py', 'sentinel_slow_loop.py', 'fastapi_sniper', 'profit_manager', 'macro_calendar'
-                ]):
-                    proc.kill()
-                    killed_processes.append(proc.info['pid'])
+                name = proc.info.get('name') or ""
+                if "python" in name.lower():
+                    cmdline = " ".join(proc.info['cmdline']) if proc.info['cmdline'] else ""
+                    if any(script in cmdline for script in TARGET_SCRIPTS):
+                        proc.kill()
+                        killed_processes.append(proc.info['pid'])
             except:
                 pass
         
