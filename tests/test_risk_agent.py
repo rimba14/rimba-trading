@@ -1,5 +1,5 @@
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import pytest
 
 # Mock MetaTrader5 module before importing from risk_agent
@@ -20,6 +20,12 @@ def test_parse_base_quote_with_suffixes():
     assert parse_base_quote("USDJPY.T") == ("USD", "JPY")
     assert parse_base_quote("AUDUSD-pro") == ("AUD", "USD")
 
+def test_parse_base_quote_extended_suffixes():
+    """Test pairs with extra suffixes like .hk, .f as mentioned in task."""
+    # These currently fail (return EURUSD.HK, USD), so they will confirm the fix later
+    assert parse_base_quote("EURUSD.hk") == ("EUR", "USD")
+    assert parse_base_quote("EURUSD.f") == ("EUR", "USD")
+
 def test_parse_base_quote_metals():
     """Test specific metal custom overrides."""
     assert parse_base_quote("XAUUSD") == ("XAU", "USD")
@@ -34,20 +40,21 @@ def test_parse_base_quote_indices_and_fallbacks():
     assert parse_base_quote("FRA40") == ("EUR", "USD")
     assert parse_base_quote("US30") == ("US30", "USD")
     assert parse_base_quote("SPX500") == ("SPX500", "USD")
+    assert parse_base_quote("BTCUSD") == ("BTC", "USD")
+    assert parse_base_quote("EUR") == ("EUR", "USD")
 
-def test_calculate_currency_exposure_error_path(mocker):
+def test_calculate_currency_exposure_error_path():
     """Test that calculate_currency_exposure handles parsing exceptions gracefully."""
     class MockPositionWithException:
         @property
         def symbol(self):
             raise ValueError("Simulated parsing error")
 
-    mock_logger = mocker.patch("agents.risk_agent.logger")
+    with patch("agents.risk_agent.logger") as mock_logger:
+        positions = [MockPositionWithException()]
+        exposures = calculate_currency_exposure(positions)
 
-    positions = [MockPositionWithException()]
-    exposures = calculate_currency_exposure(positions)
-
-    assert exposures == {}
-    mock_logger.warning.assert_called_once()
-    call_arg = mock_logger.warning.call_args[0][0]
-    assert "[RISK_EXPOSURE_ERR] Failed parsing position" in call_arg
+        assert exposures == {}
+        mock_logger.warning.assert_called_once()
+        call_arg = mock_logger.warning.call_args[0][0]
+        assert "[RISK_EXPOSURE_ERR] Failed parsing position" in call_arg
