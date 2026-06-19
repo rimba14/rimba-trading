@@ -57,6 +57,73 @@ def monitor_and_delegate():
         except Exception as e:
             logging.error(f"Failed to delegate {f}: {e}")
 
+def _run_leap_iterations(task_data, candidate_path):
+    """
+    Internal helper to run the iterative LEAP code generation and validation.
+    """
+    iterations = 0
+    max_iterations = task_data["leap_constraints"]["max_self_correction_iterations"]
+    success = False
+
+    while iterations < max_iterations:
+        iterations += 1
+        logging.info(f"[LEAP-2] Segmented Code Generation (Attempt {iterations}/{max_iterations})...")
+
+        # Mock generation of buggy code on attempt 1, clean code on attempt 2
+        with open(candidate_path, 'w') as patch_f:
+            if iterations == 1:
+                patch_f.write("def resolve():\n    return syntax_error_missing_colon\n")
+            else:
+                patch_f.write("def resolve():\n    return True\n")
+                
+        # LEAP Step 3: Closed-Loop Compiler Feedback
+        logging.info(f"[LEAP-3] Closed-Loop Compiler Feedback (python -m py_compile)...")
+        res = subprocess.run(["python", "-m", "py_compile", candidate_path], capture_output=True, text=True)
+
+        if res.returncode == 0:
+            logging.info(f"[LEAP-SUCCESS] Patch compiled successfully on iteration {iterations}.")
+            success = True
+            break
+        else:
+            err_trace = res.stderr.strip() or res.stdout.strip()
+            logging.warning(f"[LEAP-VIOLATION] Formal proof violation. Injecting traceback into agent context: {err_trace}")
+            
+    return success, iterations
+
+def _process_sandbox_task(task_id, task_path):
+    """
+    Internal helper to process a single sandbox task.
+    """
+    try:
+        with open(task_path, 'r') as file:
+            task_data = json.load(file)
+
+        if task_data.get("status") != "AWAITING_SUBAGENT_EXECUTION":
+            return
+            
+        logging.info(f"[LEAP] Initializing Sub-Agent Context for Task: {task_id}")
+
+        # LEAP Step 1: High-Level Informal Blueprinting
+        logging.info(f"[LEAP-1] Generating Blueprint for {task_data.get('anomaly_description')}...")
+        time.sleep(0.5) # Mocking agent reasoning time
+
+        candidate_path = os.path.join(DELEGATED_TASKS_DIR, f"candidate_patch_{task_id}.py")
+
+        success, _ = _run_leap_iterations(task_data, candidate_path)
+
+        if success:
+            task_data["status"] = "RESOLVED"
+        else:
+            max_iterations = task_data["leap_constraints"]["max_self_correction_iterations"]
+            logging.critical(f"[LEAP-CIRCUIT-BREAKER] Task {task_id} failed after {max_iterations} iterations. Safely rolling back script environment.")
+            task_data["status"] = "FAILED_CIRCUIT_BREAKER_TRIGGERED"
+            
+        with open(task_path, 'w') as out_f:
+            json.dump(task_data, out_f, indent=4)
+            
+    except Exception as e:
+        logging.error(f"[LEAP-ERROR] Sandbox execution failure on {task_id}: {e}")
+
 def execute_leap_loop():
     """
     Executes the 3-part deductive reasoning LEAP loop on pending sandbox tasks.
@@ -64,58 +131,7 @@ def execute_leap_loop():
     tasks = [f for f in os.listdir(DELEGATED_TASKS_DIR) if f.startswith('sandbox_task_')]
     for t in tasks:
         task_path = os.path.join(DELEGATED_TASKS_DIR, t)
-        try:
-            with open(task_path, 'r') as file:
-                task_data = json.load(file)
-            
-            if task_data.get("status") != "AWAITING_SUBAGENT_EXECUTION":
-                continue
-                
-            logging.info(f"[LEAP] Initializing Sub-Agent Context for Task: {t}")
-            
-            # LEAP Step 1: High-Level Informal Blueprinting
-            logging.info(f"[LEAP-1] Generating Blueprint for {task_data.get('anomaly_description')}...")
-            time.sleep(0.5) # Mocking agent reasoning time
-            
-            candidate_path = os.path.join(DELEGATED_TASKS_DIR, f"candidate_patch_{t}.py")
-            iterations = 0
-            max_iterations = task_data["leap_constraints"]["max_self_correction_iterations"]
-            success = False
-            
-            while iterations < max_iterations:
-                iterations += 1
-                logging.info(f"[LEAP-2] Segmented Code Generation (Attempt {iterations}/{max_iterations})...")
-                
-                # Mock generation of buggy code on attempt 1, clean code on attempt 2
-                with open(candidate_path, 'w') as patch_f:
-                    if iterations == 1:
-                        patch_f.write("def resolve():\n    return syntax_error_missing_colon\n")
-                    else:
-                        patch_f.write("def resolve():\n    return True\n")
-                        
-                # LEAP Step 3: Closed-Loop Compiler Feedback
-                logging.info(f"[LEAP-3] Closed-Loop Compiler Feedback (python -m py_compile)...")
-                res = subprocess.run(["python", "-m", "py_compile", candidate_path], capture_output=True, text=True)
-                
-                if res.returncode == 0:
-                    logging.info(f"[LEAP-SUCCESS] Patch compiled successfully on iteration {iterations}.")
-                    success = True
-                    break
-                else:
-                    err_trace = res.stderr.strip() or res.stdout.strip()
-                    logging.warning(f"[LEAP-VIOLATION] Formal proof violation. Injecting traceback into agent context: {err_trace}")
-            
-            if success:
-                task_data["status"] = "RESOLVED"
-            else:
-                logging.critical(f"[LEAP-CIRCUIT-BREAKER] Task {t} failed after {max_iterations} iterations. Safely rolling back script environment.")
-                task_data["status"] = "FAILED_CIRCUIT_BREAKER_TRIGGERED"
-                
-            with open(task_path, 'w') as out_f:
-                json.dump(task_data, out_f, indent=4)
-                
-        except Exception as e:
-            logging.error(f"[LEAP-ERROR] Sandbox execution failure on {t}: {e}")
+        _process_sandbox_task(t, task_path)
 
 def monitor_photonic_health():
     """
