@@ -415,38 +415,8 @@ def status():
 class StripStopsRequest(BaseModel):
     ticket: int
 
-@app.post("/strip_stops", dependencies=[Depends(verify_api_key)])
-async def strip_stops_endpoint(req: StripStopsRequest):
-    """v30.98: Strip physical SL/TP from a position. Stops are ALWAYS virtual — managed by profit_manager_v28_34.py."""
-    ticket = req.ticket
-    positions = mt5.positions_get(ticket=ticket)
-    if not positions:
-        raise HTTPException(status_code=404, detail=f"Position {ticket} not found")
-    pos = positions[0]
-    request = {
-        "action": mt5.TRADE_ACTION_SLTP,
-        "symbol": pos.symbol,
-        "position": ticket,
-        "sl": 0.0,
-        "tp": 0.0,
-    }
-    result = mt5.order_send(request)
-    retcode = result.retcode if result else "FAILED"
-    logger.warning(f"STOPS_STRIPPED: ticket={ticket} symbol={pos.symbol} retcode={retcode}")
-    if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-        return {"stripped": True, "ticket": ticket, "symbol": pos.symbol}
-    else:
-        raise HTTPException(status_code=500, detail=f"Strip failed: retcode={retcode}")
-
-@app.post("/execute_trade", dependencies=[Depends(verify_api_key)])
-async def execute_trade_endpoint(signal: TradeSignal, request: Request):
-    """Securely accepts and executes trade signals from the Oracle Brain."""
-    is_fuzzing = request.headers.get("IS_FUZZING") == "True"
-    logger.info(f"Received Signal: {signal.symbol} {signal.direction} (P={signal.conviction})")
-    
-    mapped_regime = "TREND" if "TREND" in signal.wasserstein_state else "RANGE"
-    
-    # --- LEVEL 64 SRE: DRY-FIRE SIMULATION GATES ---
+def _verify_simulation_gates(signal: TradeSignal, mapped_regime: str):
+    """LEVEL 64 SRE: DRY-FIRE SIMULATION GATES."""
     # Wall 3 Veto: RANGE Regime Momentum Block (Pattern 1)
     if mapped_regime == "RANGE" and (signal.rsi is not None and signal.rsi > 50.0):
         logger.warning(f"[{signal.symbol}] [WALL 3 VETO] Pattern 1: Regime Misalignment. Strategy inherently opposed to HMM state.")
@@ -470,20 +440,9 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
     if signal.alpha_features is not None and len(signal.alpha_features) == 0:
         logger.warning(f"[{signal.symbol}] [WALL 2 VETO] Pattern 4: Empty Alpha Features.")
         raise HTTPException(status_code=406, detail="Pattern 4: Empty Alpha Features Warning")
-        
-    # Phase 5 Dry-Fire simulation bypass
-    if os.environ.get("SENTINEL_DRY_FIRE") == "1":
-        logger.info(f"[{signal.symbol}] Dry-fire simulation pass.")
-        return {"status": "success", "symbol": signal.symbol, "lot": 0.01}
-        
-    # 1. Staleness Check
-    ts = signal.timestamp if signal.timestamp is not None else int(time.time())
-    staleness = time.time() - ts
-    if staleness > STALENESS_THRESHOLD:
-        logger.warning(f"[{signal.symbol}] Signal REJECTED: STALE ({staleness:.1f}s old)")
-        raise HTTPException(status_code=400, detail="Signal stale")
 
-    # 2. Epistemic Gate (Volatility-Adjusted VAG Gate)
+def _verify_epistemic_gate(signal: TradeSignal) -> Tuple[float, float]:
+    """Epistemic Gate (Volatility-Adjusted VAG Gate)."""
     norm_p = abs(signal.conviction - 0.5) + 0.5
     high_vol_assets = {"NAS100", "US30", "SPX500", "SP500", "GER40", "NAS100.r", "XAUUSD", "XAGUSD", "GOLD", "SILVER"}
     base_gate = 0.72 if signal.symbol.upper() in high_vol_assets else 0.68
@@ -521,7 +480,10 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
         raise HTTPException(status_code=400, detail=f"Epistemic gate block (VAG: {target_gate:.3f})")
         
     logger.info(f"[{signal.symbol}] Signal VALID: NormP {norm_p} >= SlowLoop Gate {target_gate}")
+    return norm_p, target_gate
 
+def _verify_toxicity_and_regime_vetos(signal: TradeSignal, mapped_regime: str, vpin_val: float):
+    """Regime alignment, amnesia, hysteresis, and VPIN toxicity gating."""
     # 2b. Native MT5 Ledger Amnesia Lock Check (v27.0: 24-hour Embargo)
     if is_amnesia_lock_active(signal.symbol, cooldown_seconds=86400):
         logger.warning(f"[{signal.symbol}] Signal REJECTED: Amnesia Lock Active (24-hour Embargo)")
@@ -541,7 +503,85 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
         logger.warning(f"[{signal.symbol}] [WALL 3 VETO] Pattern 1: Regime Misalignment. Strategy inherently opposed to HMM state. ({signal.wasserstein_state} vs {signal.signal_type})")
         raise HTTPException(status_code=403, detail="Regime Misalignment (TREND vs Mean-Reversion)")
 
-    # 2c. Pre-Trade Toxicity Gating (VPIN)
+    if vpin_val > 0.750:
+        logger.warning(f"[{signal.symbol}] [WALL 2 VETO] Pattern 6: Toxicity Blindness. Adversarial order flow detected. (VPIN={vpin_val:.3f})")
+        raise HTTPException(status_code=429, detail="Order-flow toxicity threshold breached (VPIN > 0.750)")
+
+def _handle_mutual_exclusion(signal: TradeSignal, lot_size: float, price: float, incoming_notional: float, account_info: Any):
+    """Pre-Validation Margin Shield / Atomic Mutual Exclusion Execution."""
+    all_positions = mt5.positions_get()
+    if all_positions:
+        for p in all_positions:
+            if signal.symbol in p.symbol and p.magic == MAGIC_NUMBER:
+                p_dir = "BUY" if p.type == mt5.ORDER_TYPE_BUY else "SELL"
+                if p_dir != signal.direction:
+                    # Estimate margin required for the incoming trade
+                    action_type = mt5.ORDER_TYPE_BUY if signal.direction == "BUY" else mt5.ORDER_TYPE_SELL
+                    est_margin = mt5.order_calc_margin(action_type, signal.symbol, lot_size, price)
+                    if est_margin is None:
+                        est_margin = incoming_notional / 5.0
+
+                    if account_info:
+                        margin_free = account_info.margin_free
+                        margin_level = account_info.margin_level
+                        if (margin_level > 0 and margin_level < 205.0) or est_margin > margin_free:
+                            logger.warning(f"[{signal.symbol}] [MARGIN VETO] Mutual Exclusion vetoed: Margin Level ({margin_level:.1f}%) < 205.0% OR Est Margin (${est_margin:.2f}) > Margin Free (${margin_free:.2f}). Blocking inline liquidation.")
+                            return {"status": "rejected", "detail": "Mutual Exclusion vetoed by Margin Shield"}
+
+                    logger.info(f"[{signal.symbol}] Triggering Pre-Validated Mutual Exclusion exit for ticket #{p.ticket}")
+                    execute_exit(p.ticket, p.symbol, "Mutual Excl")
+    return None
+
+@app.post("/strip_stops", dependencies=[Depends(verify_api_key)])
+async def strip_stops_endpoint(req: StripStopsRequest):
+    """v30.98: Strip physical SL/TP from a position. Stops are ALWAYS virtual — managed by profit_manager_v28_34.py."""
+    ticket = req.ticket
+    positions = mt5.positions_get(ticket=ticket)
+    if not positions:
+        raise HTTPException(status_code=404, detail=f"Position {ticket} not found")
+    pos = positions[0]
+    request = {
+        "action": mt5.TRADE_ACTION_SLTP,
+        "symbol": pos.symbol,
+        "position": ticket,
+        "sl": 0.0,
+        "tp": 0.0,
+    }
+    result = mt5.order_send(request)
+    retcode = result.retcode if result else "FAILED"
+    logger.warning(f"STOPS_STRIPPED: ticket={ticket} symbol={pos.symbol} retcode={retcode}")
+    if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+        return {"stripped": True, "ticket": ticket, "symbol": pos.symbol}
+    else:
+        raise HTTPException(status_code=500, detail=f"Strip failed: retcode={retcode}")
+
+@app.post("/execute_trade", dependencies=[Depends(verify_api_key)])
+async def execute_trade_endpoint(signal: TradeSignal, request: Request):
+    """Securely accepts and executes trade signals from the Oracle Brain."""
+    is_fuzzing = request.headers.get("IS_FUZZING") == "True"
+    logger.info(f"Received Signal: {signal.symbol} {signal.direction} (P={signal.conviction})")
+
+    mapped_regime = "TREND" if "TREND" in signal.wasserstein_state else "RANGE"
+
+    # --- LEVEL 64 SRE: DRY-FIRE SIMULATION GATES ---
+    _verify_simulation_gates(signal, mapped_regime)
+
+    # Phase 5 Dry-Fire simulation bypass
+    if os.environ.get("SENTINEL_DRY_FIRE") == "1":
+        logger.info(f"[{signal.symbol}] Dry-fire simulation pass.")
+        return {"status": "success", "symbol": signal.symbol, "lot": 0.01}
+
+    # 1. Staleness Check
+    ts = signal.timestamp if signal.timestamp is not None else int(time.time())
+    staleness = time.time() - ts
+    if staleness > STALENESS_THRESHOLD:
+        logger.warning(f"[{signal.symbol}] Signal REJECTED: STALE ({staleness:.1f}s old)")
+        raise HTTPException(status_code=400, detail="Signal stale")
+
+    # 2. Epistemic Gate (Volatility-Adjusted VAG Gate)
+    _norm_p, _target_gate = _verify_epistemic_gate(signal)
+
+    # 2b, 2c, WALL 3, Toxicity Gating
     vpin_val = getattr(signal, 'vpin', 0.0)
     if vpin_val <= 0.0:
         try:
@@ -551,10 +591,8 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
                     vpin_val = float(json.load(vf).get("vpin", 0.0))
         except Exception:
             pass
-            
-    if vpin_val > 0.750:
-        logger.warning(f"[{signal.symbol}] [WALL 2 VETO] Pattern 6: Toxicity Blindness. Adversarial order flow detected. (VPIN={vpin_val:.3f})")
-        raise HTTPException(status_code=429, detail="Order-flow toxicity threshold breached (VPIN > 0.750)")
+
+    _verify_toxicity_and_regime_vetos(signal, mapped_regime, vpin_val)
 
     # Fetch account info early to offload I/O and pass to downstream gates
     account_info = await get_cached_account_info_async()
@@ -601,28 +639,9 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
 
     # v23.15 Directive: Pre-Validation Margin Shield / Atomic Mutual Exclusion Execution
     # Logic flows strictly: Signal Received -> Delta P Gate (Î”P) -> Margin Pre-Validation Gate -> If Pass: Liquidate Old Position -> Execute New Position.
-    all_positions = mt5.positions_get()
-    if all_positions:
-        # account_info fetched above
-        for p in all_positions:
-            if signal.symbol in p.symbol and p.magic == MAGIC_NUMBER:
-                p_dir = "BUY" if p.type == mt5.ORDER_TYPE_BUY else "SELL"
-                if p_dir != signal.direction:
-                    # Estimate margin required for the incoming trade
-                    action_type = mt5.ORDER_TYPE_BUY if signal.direction == "BUY" else mt5.ORDER_TYPE_SELL
-                    est_margin = mt5.order_calc_margin(action_type, signal.symbol, lot_size, price)
-                    if est_margin is None:
-                        est_margin = incoming_notional / 5.0
-                        
-                    if account_info:
-                        margin_free = account_info.margin_free
-                        margin_level = account_info.margin_level
-                        if (margin_level > 0 and margin_level < 205.0) or est_margin > margin_free:
-                            logger.warning(f"[{signal.symbol}] [MARGIN VETO] Mutual Exclusion vetoed: Margin Level ({margin_level:.1f}%) < 205.0% OR Est Margin (${est_margin:.2f}) > Margin Free (${margin_free:.2f}). Blocking inline liquidation.")
-                            return {"status": "rejected", "detail": "Mutual Exclusion vetoed by Margin Shield"}
-                            
-                    logger.info(f"[{signal.symbol}] Triggering Pre-Validated Mutual Exclusion exit for ticket #{p.ticket}")
-                    execute_exit(p.ticket, p.symbol, "Mutual Excl")
+    res = _handle_mutual_exclusion(signal, lot_size, price, incoming_notional, account_info)
+    if res:
+        return res
 
     # 5. Execution
     if getattr(account_info, 'capital_constraint_warning', False):
