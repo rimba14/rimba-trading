@@ -820,6 +820,19 @@ async def check_risk_gates_async(symbol, direction, wasserstein_state, incoming_
 
 # --- DIRECTIVE OMEGA HELPERS & LAYER 5 COMPOSITE PRE-FLIGHT CHECKLIST ---
 
+def _load_macro_events() -> List[Dict[str, Any]]:
+    """Private helper to load upcoming macro events from centralized JSON."""
+    macro_path = Path("C:/Sentinel_Project/data/macro_state.json")
+    if not macro_path.exists():
+        return []
+    try:
+        with open(macro_path, "r", encoding="utf-8") as f:
+            m_state = json.load(f)
+            return m_state.get("upcoming_events", [])
+    except Exception as e:
+        logger.warning(f"[MACRO LOAD ERR] Failed to parse {macro_path}: {e}")
+        return []
+
 def is_in_jpy_blackout() -> bool:
     """Check if JPY pairs open hour blackout is active (Rule 6.2)."""
     now_utc = datetime.now(timezone.utc)
@@ -834,28 +847,18 @@ def is_in_jpy_blackout() -> bool:
 
 def is_in_metals_macro_blackout(symbol: str) -> bool:
     """Check if Metals USD macro release blackout is active (Rule 6.3)."""
-    sym_upper = symbol.upper()
     metals = {"XAUUSD", "XAGUSD", "GOLD", "SILVER", "XPTUSD", "XPDUSD"}
-    if sym_upper not in metals:
+    if symbol.upper() not in metals:
         return False
-        
-    try:
-        macro_path = Path("C:/Sentinel_Project/data/macro_state.json")
-        if macro_path.exists():
-            with open(macro_path, "r") as f:
-                m_state = json.load(f)
-                events = m_state.get("upcoming_events", [])
-                now_ts = time.time()
-                for ev in events:
-                    ev_time = ev.get("time", 0)
-                    impact = ev.get("impact", "").upper()
-                    currency = ev.get("currency", "").upper()
-                    if currency == "USD" and impact in ["HIGH", "TIB-1", "TIER-1"]:
-                        if abs(now_ts - ev_time) <= 15 * 60: # +/- 15 mins
-                            return True
-    except Exception:
-        pass
-    return False
+
+    events = _load_macro_events()
+    now_ts = time.time()
+    return any(
+        ev.get("currency", "").upper() == "USD" and
+        ev.get("impact", "").upper() in ["HIGH", "TIB-1", "TIER-1"] and
+        abs(now_ts - ev.get("time", 0)) <= 900  # 15 minutes
+        for ev in events
+    )
 
 # Dynamic Liquidity-Tiered Event Horizons (v28.15 Rule)
 MACRO_BLACKOUT_TIERS = {
@@ -899,28 +902,21 @@ def is_wall5_macro_blackout(symbol: str) -> Tuple[bool, str]:
     blackout_hours = MACRO_BLACKOUT_TIERS.get(sym_upper, 24.0) # Tier 3 defaults to 24.0 hours
             
     # 3. Iterate through macro calendar in macro_state.json
-    try:
-        macro_path = Path("C:/Sentinel_Project/data/macro_state.json")
-        if macro_path.exists():
-            with open(macro_path, "r", encoding="utf-8") as f:
-                m_state = json.load(f)
-                events = m_state.get("upcoming_events", [])
-                now_ts = time.time()
-                for ev in events:
-                    ev_time = ev.get("time", 0)
-                    impact = ev.get("impact", "").upper()
-                    currency = ev.get("currency", "").upper()
-                    event_name = ev.get("event", "")
-                    
-                    if currency in currencies_to_check and impact == "HIGH":
-                        time_until = ev_time - now_ts
-                        if 0 < time_until <= blackout_hours * 3600: # Dynamic Tier Blackout
-                            hours_until = time_until / 3600.0
-                            msg = f"[WALL 5 VETO] {symbol} blocked due to Tier-1 {currency} Event ({event_name}) in {hours_until:.1f} hours (Tier Limit: {blackout_hours}h)."
-                            logger.warning(msg)
-                            return True, msg
-    except Exception as e:
-        logger.warning(f"[WALL 5 SHIELD ERR] Failed to parse macro shield: {e}")
+    events = _load_macro_events()
+    now_ts = time.time()
+    for ev in events:
+        ev_time = ev.get("time", 0)
+        impact = ev.get("impact", "").upper()
+        currency = ev.get("currency", "").upper()
+        event_name = ev.get("event", "")
+
+        if currency in currencies_to_check and impact == "HIGH":
+            time_until = ev_time - now_ts
+            if 0 < time_until <= blackout_hours * 3600: # Dynamic Tier Blackout
+                hours_until = time_until / 3600.0
+                msg = f"[WALL 5 VETO] {symbol} blocked due to Tier-1 {currency} Event ({event_name}) in {hours_until:.1f} hours (Tier Limit: {blackout_hours}h)."
+                logger.warning(msg)
+                return True, msg
         
     return False, ""
 
