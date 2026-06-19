@@ -1361,7 +1361,7 @@ def _is_auth_error(exc: BaseException) -> bool:
     return True
 
 
-def _handle_auth_error_and_retry(
+async def _handle_auth_error_and_retry(
     server_name: str,
     exc: BaseException,
     retry_call,
@@ -1387,7 +1387,7 @@ def _handle_auth_error_and_retry(
     Args:
         server_name: Name of the MCP server that raised.
         exc: The exception from the failed tool call.
-        retry_call: Zero-arg callable that re-runs the tool call, returning
+        retry_call: Async zero-arg callable that re-runs the tool call, returning
             the same JSON string format as the handler.
         op_description: Human-readable name of the operation (for logs).
 
@@ -1405,7 +1405,7 @@ def _handle_auth_error_and_retry(
         return await manager.handle_401(server_name, None)
 
     try:
-        recovered = _run_on_mcp_loop(_recover(), timeout=10)
+        recovered = await _run_on_mcp_loop_async(_recover(), timeout=10)
     except Exception as rec_exc:
         logger.warning(
             "MCP OAuth '%s': recovery attempt failed: %s",
@@ -1427,7 +1427,7 @@ def _handle_auth_error_and_retry(
                 while time.monotonic() < deadline:
                     if srv.session is not None and srv._ready.is_set():
                         break
-                    time.sleep(0.25)
+                    await asyncio.sleep(0.25)
 
         # A successful OAuth recovery is independent evidence that the
         # server is viable again, so close the circuit breaker here —
@@ -1440,7 +1440,7 @@ def _handle_auth_error_and_retry(
         _reset_server_error(server_name)
 
         try:
-            result = retry_call()
+            result = await retry_call()
             try:
                 parsed = json.loads(result)
                 if "error" not in parsed:
@@ -1574,6 +1574,53 @@ def _run_on_mcp_loop(coro, timeout: float = 30):
             continue
 
 
+async def _run_on_mcp_loop_async(coro, timeout: float = 30):
+    """Schedule a coroutine on the MCP event loop and non-blockingly wait until done.
+
+    Similar to _run_on_mcp_loop, but asynchronous so the event loop
+    of the caller thread is not blocked while waiting for the MCP result.
+    """
+    from tools.interrupt import is_interrupted
+
+    with _lock:
+        loop = _mcp_loop
+    if loop is None or not loop.is_running():
+        raise RuntimeError("MCP event loop is not running")
+
+    # Future from the background thread's loop
+    cf_future = asyncio.run_coroutine_threadsafe(coro, loop)
+    # Wrapped for the current thread's loop
+    aio_future = asyncio.wrap_future(cf_future)
+
+    current_loop = asyncio.get_running_loop()
+    deadline = None if timeout is None else current_loop.time() + timeout
+
+    while not aio_future.done():
+        if is_interrupted():
+            aio_future.cancel()
+            raise InterruptedError("User sent a new message")
+
+        wait_timeout = 0.1
+        if deadline is not None:
+            remaining = deadline - current_loop.time()
+            if remaining <= 0:
+                aio_future.cancel()
+                raise asyncio.TimeoutError()
+            wait_timeout = min(wait_timeout, remaining)
+
+        try:
+            # Use shield so that wait_for timeout doesn't cancel our underlying future
+            await asyncio.wait_for(asyncio.shield(aio_future), timeout=wait_timeout)
+        except (asyncio.TimeoutError, concurrent.futures.TimeoutError):
+            # Timeout during the 0.1s poll; check interrupt and loop again
+            continue
+        except Exception:
+            # Future failed or was cancelled; will be caught by final await
+            break
+
+    return await aio_future
+
+
 def _interrupted_call_result() -> str:
     """Standardized JSON error for a user-interrupted MCP tool call."""
     return json.dumps({
@@ -1652,13 +1699,13 @@ async def _connect_server(name: str, config: dict) -> MCPServerTask:
 # ---------------------------------------------------------------------------
 
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
-    """Return a sync handler that calls an MCP tool via the background loop.
+    """Return an async handler that calls an MCP tool via the background loop.
 
     The handler conforms to the registry's dispatch interface:
     ``handler(args_dict, **kwargs) -> str``
     """
 
-    def _handler(args: dict, **kwargs) -> str:
+    async def _handler(args: dict, **kwargs) -> str:
         # Circuit breaker: if this server has failed too many times
         # consecutively, short-circuit with a clear message so the model
         # stops retrying and uses alternative approaches (#10447).
@@ -1728,11 +1775,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 return json.dumps({"result": structured}, ensure_ascii=False)
             return json.dumps({"result": text_result}, ensure_ascii=False)
 
-        def _call_once():
-            return _run_on_mcp_loop(_call(), timeout=tool_timeout)
+        async def _call_once():
+            return await _run_on_mcp_loop_async(_call(), timeout=tool_timeout)
 
         try:
-            result = _call_once()
+            result = await _call_once()
             # Check if the MCP tool itself returned an error
             try:
                 parsed = json.loads(result)
@@ -1749,7 +1796,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # Auth-specific recovery path: consult the manager, signal
             # reconnect if viable, retry once. Returns None to fall
             # through for non-auth exceptions.
-            recovered = _handle_auth_error_and_retry(
+            recovered = await _handle_auth_error_and_retry(
                 server_name, exc, _call_once,
                 f"tools/call {tool_name}",
             )
@@ -1771,9 +1818,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
 
 
 def _make_list_resources_handler(server_name: str, tool_timeout: float):
-    """Return a sync handler that lists resources from an MCP server."""
+    """Return an async handler that lists resources from an MCP server."""
 
-    def _handler(args: dict, **kwargs) -> str:
+    async def _handler(args: dict, **kwargs) -> str:
         with _lock:
             server = _servers.get(server_name)
         if not server or not server.session:
@@ -1797,15 +1844,15 @@ def _make_list_resources_handler(server_name: str, tool_timeout: float):
                 resources.append(entry)
             return json.dumps({"resources": resources}, ensure_ascii=False)
 
-        def _call_once():
-            return _run_on_mcp_loop(_call(), timeout=tool_timeout)
+        async def _call_once():
+            return await _run_on_mcp_loop_async(_call(), timeout=tool_timeout)
 
         try:
-            return _call_once()
+            return await _call_once()
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:
-            recovered = _handle_auth_error_and_retry(
+            recovered = await _handle_auth_error_and_retry(
                 server_name, exc, _call_once, "resources/list",
             )
             if recovered is not None:
@@ -1823,9 +1870,9 @@ def _make_list_resources_handler(server_name: str, tool_timeout: float):
 
 
 def _make_read_resource_handler(server_name: str, tool_timeout: float):
-    """Return a sync handler that reads a resource by URI from an MCP server."""
+    """Return an async handler that reads a resource by URI from an MCP server."""
 
-    def _handler(args: dict, **kwargs) -> str:
+    async def _handler(args: dict, **kwargs) -> str:
         from tools.registry import tool_error
 
         with _lock:
@@ -1851,15 +1898,15 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
                     parts.append(f"[binary data, {len(block.blob)} bytes]")
             return json.dumps({"result": "\n".join(parts) if parts else ""}, ensure_ascii=False)
 
-        def _call_once():
-            return _run_on_mcp_loop(_call(), timeout=tool_timeout)
+        async def _call_once():
+            return await _run_on_mcp_loop_async(_call(), timeout=tool_timeout)
 
         try:
-            return _call_once()
+            return await _call_once()
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:
-            recovered = _handle_auth_error_and_retry(
+            recovered = await _handle_auth_error_and_retry(
                 server_name, exc, _call_once, "resources/read",
             )
             if recovered is not None:
@@ -1877,9 +1924,9 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
 
 
 def _make_list_prompts_handler(server_name: str, tool_timeout: float):
-    """Return a sync handler that lists prompts from an MCP server."""
+    """Return an async handler that lists prompts from an MCP server."""
 
-    def _handler(args: dict, **kwargs) -> str:
+    async def _handler(args: dict, **kwargs) -> str:
         with _lock:
             server = _servers.get(server_name)
         if not server or not server.session:
@@ -1908,15 +1955,15 @@ def _make_list_prompts_handler(server_name: str, tool_timeout: float):
                 prompts.append(entry)
             return json.dumps({"prompts": prompts}, ensure_ascii=False)
 
-        def _call_once():
-            return _run_on_mcp_loop(_call(), timeout=tool_timeout)
+        async def _call_once():
+            return await _run_on_mcp_loop_async(_call(), timeout=tool_timeout)
 
         try:
-            return _call_once()
+            return await _call_once()
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:
-            recovered = _handle_auth_error_and_retry(
+            recovered = await _handle_auth_error_and_retry(
                 server_name, exc, _call_once, "prompts/list",
             )
             if recovered is not None:
@@ -1934,9 +1981,9 @@ def _make_list_prompts_handler(server_name: str, tool_timeout: float):
 
 
 def _make_get_prompt_handler(server_name: str, tool_timeout: float):
-    """Return a sync handler that gets a prompt by name from an MCP server."""
+    """Return an async handler that gets a prompt by name from an MCP server."""
 
-    def _handler(args: dict, **kwargs) -> str:
+    async def _handler(args: dict, **kwargs) -> str:
         from tools.registry import tool_error
 
         with _lock:
@@ -1973,15 +2020,15 @@ def _make_get_prompt_handler(server_name: str, tool_timeout: float):
                 resp["description"] = result.description
             return json.dumps(resp, ensure_ascii=False)
 
-        def _call_once():
-            return _run_on_mcp_loop(_call(), timeout=tool_timeout)
+        async def _call_once():
+            return await _run_on_mcp_loop_async(_call(), timeout=tool_timeout)
 
         try:
-            return _call_once()
+            return await _call_once()
         except InterruptedError:
             return _interrupted_call_result()
         except Exception as exc:
-            recovered = _handle_auth_error_and_retry(
+            recovered = await _handle_auth_error_and_retry(
                 server_name, exc, _call_once, "prompts/get",
             )
             if recovered is not None:
@@ -2266,7 +2313,7 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
             schema=schema,
             handler=_make_tool_handler(name, mcp_tool.name, server.tool_timeout),
             check_fn=_make_check_fn(name),
-            is_async=False,
+            is_async=True,
             description=schema["description"],
         )
         registered_names.append(tool_name_prefixed)
@@ -2302,7 +2349,7 @@ def _register_server_tools(name: str, server: MCPServerTask, config: dict) -> Li
             schema=schema,
             handler=handler,
             check_fn=check_fn,
-            is_async=False,
+            is_async=True,
             description=schema["description"],
         )
         registered_names.append(util_name)
