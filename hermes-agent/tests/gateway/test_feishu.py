@@ -2806,17 +2806,19 @@ class TestPendingInboundQueue(unittest.TestCase):
         from gateway.platforms.feishu import FeishuAdapter
 
         adapter = FeishuAdapter(PlatformConfig())
-        adapter._loop = None  # Simulate "before start()" or "during reconnect"
+        mock_loop = Mock()
+        adapter._loop = mock_loop  # Simulate "before start()" or "during reconnect"
 
-        with patch("gateway.platforms.feishu.threading.Thread") as thread_cls:
+        # Mock loop to NOT accept callbacks
+        with patch.object(adapter, "_loop_accepts_callbacks", return_value=False):
             adapter._on_message_event(SimpleNamespace(tag="evt-1"))
             adapter._on_message_event(SimpleNamespace(tag="evt-2"))
             adapter._on_message_event(SimpleNamespace(tag="evt-3"))
 
         # All three queued, none dropped.
         self.assertEqual(len(adapter._pending_inbound_events), 3)
-        # Only ONE drainer thread scheduled, not one per event.
-        self.assertEqual(thread_cls.call_count, 1)
+        # Only ONE drainer task scheduled, not one per event.
+        self.assertEqual(mock_loop.call_soon_threadsafe.call_count, 1)
         # Drain scheduled flag set.
         self.assertTrue(adapter._pending_drain_scheduled)
 
@@ -2826,38 +2828,39 @@ class TestPendingInboundQueue(unittest.TestCase):
         from gateway.platforms.feishu import FeishuAdapter
 
         adapter = FeishuAdapter(PlatformConfig())
-        adapter._loop = None
+        adapter._loop = Mock()
         adapter._running = True
 
         class _ReadyLoop:
             def is_closed(self):
                 return False
 
-        # Queue three events while loop is None (simulate the race).
+        # Queue three events while loop is busy (simulate the race).
         events = [SimpleNamespace(tag=f"evt-{i}") for i in range(3)]
-        with patch("gateway.platforms.feishu.threading.Thread"):
+        with patch.object(adapter, "_loop_accepts_callbacks", return_value=False):
             for ev in events:
                 adapter._on_message_event(ev)
 
         self.assertEqual(len(adapter._pending_inbound_events), 3)
 
-        # Now the loop becomes ready; run the drainer inline (not as a thread)
+        # Now the loop becomes ready; run the drainer inline (await it)
         # to verify it replays the queue.
         adapter._loop = _ReadyLoop()
 
-        future = SimpleNamespace(add_done_callback=lambda *_a, **_kw: None)
         submitted: list = []
 
-        def _submit(coro, _loop):
+        def _submit(coro):
             submitted.append(coro)
+            # We must close the coro if we don't await it to avoid warnings,
+            # but _handle_message_event_data is what's being called.
             coro.close()
-            return future
+            return Mock()
 
         with patch(
-            "gateway.platforms.feishu.asyncio.run_coroutine_threadsafe",
+            "gateway.platforms.feishu.asyncio.create_task",
             side_effect=_submit,
         ) as submit:
-            adapter._drain_pending_inbound_events()
+            asyncio.run(adapter._drain_pending_inbound_events())
 
         # All three events dispatched to the loop.
         self.assertEqual(submit.call_count, 3)
@@ -2872,16 +2875,16 @@ class TestPendingInboundQueue(unittest.TestCase):
         from gateway.platforms.feishu import FeishuAdapter
 
         adapter = FeishuAdapter(PlatformConfig())
-        adapter._loop = None
+        adapter._loop = Mock()
         adapter._running = False  # Shutdown state
 
-        with patch("gateway.platforms.feishu.threading.Thread"):
+        with patch.object(adapter, "_loop_accepts_callbacks", return_value=False):
             adapter._on_message_event(SimpleNamespace(tag="evt-lost"))
 
         self.assertEqual(len(adapter._pending_inbound_events), 1)
 
         # Drainer should drop the queue immediately since _running is False.
-        adapter._drain_pending_inbound_events()
+        asyncio.run(adapter._drain_pending_inbound_events())
 
         self.assertEqual(len(adapter._pending_inbound_events), 0)
         self.assertFalse(adapter._pending_drain_scheduled)
