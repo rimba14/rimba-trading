@@ -3,9 +3,9 @@ from unittest.mock import MagicMock, patch, mock_open
 import sys
 import os
 
-# Mock MetaTrader5 before importing deploy_live
-mock_mt5 = MagicMock()
-sys.modules["MetaTrader5"] = mock_mt5
+# Mock dependencies before importing deploy_live
+sys.modules["psutil"] = MagicMock()
+sys.modules["MetaTrader5"] = MagicMock()
 
 import deploy_live
 
