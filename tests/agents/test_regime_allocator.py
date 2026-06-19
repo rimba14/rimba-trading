@@ -124,3 +124,40 @@ def test_get_market_regime_invalid_json():
 
     parsed_result = json.loads(result_json)
     assert "error" in parsed_result
+
+def test_get_market_regime_non_dict_json():
+    # Test valid JSON but not a dictionary (e.g., a list)
+    invalid_json = "[1, 2, 3]"
+    result_json = get_market_regime("EURUSD", "RANGE", invalid_json)
+
+    parsed_result = json.loads(result_json)
+    assert "error" in parsed_result
+    # AttributeError: 'list' object has no attribute 'get'
+
+def test_get_market_regime_empty_dict():
+    # Test empty dictionary - should NOT fail because of .get(..., 0)
+    # Actually, let's see: fft_amplitude_data.get('anomaly_detected') returns None
+    # None or 0 > 4.0 -> False. It returns "UNCERTAIN" if hmm_state is not recognized.
+    empty_json = "{}"
+    result_json = get_market_regime("EURUSD", "RANGE", empty_json)
+
+    parsed_result = json.loads(result_json)
+    assert parsed_result["regime"] == "RANGE" # "RANGE" state only checks hmm_state
+
+def test_get_market_regime_null_values():
+    # Test JSON with null values that cause TypeErrors
+    null_json = '{"volatility_sigma": null}'
+    result_json = get_market_regime("EURUSD", "BULL", null_json)
+
+    parsed_result = json.loads(result_json)
+    assert "error" in parsed_result
+    # TypeError: '>' not supported between instances of 'NoneType' and 'float'
+
+def test_get_market_regime_type_mismatch():
+    # Test JSON with incorrect types
+    type_mismatch_json = '{"volatility_sigma": "extreme"}'
+    result_json = get_market_regime("EURUSD", "BULL", type_mismatch_json)
+
+    parsed_result = json.loads(result_json)
+    assert "error" in parsed_result
+    # TypeError: '>' not supported between instances of 'str' and 'float'
