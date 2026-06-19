@@ -1005,34 +1005,15 @@ def is_consec_losses_paused() -> Tuple[bool, float]:
         pass
     return False, 0.0
 
-async def run_composite_preflight_checklist(
-    symbol: str,
-    direction: str,
-    lot: float,
-    conviction: float,
-    vpin: float,
-    wasserstein_state: str,
-    xgb_p: float,
-    ddqn_p: float,
-    payload: dict = None,
-) -> Tuple[bool, str]:
-    """
-    Directive Omega: Layer 5 - Composite Pre-Flight Checklist.
-    Verifies 20 critical protections before dispatching order.
-    """
-    logger.info(f"[{symbol}] Running 20-point Composite Pre-Flight Checklist...")
-
+def _check_sizing_and_affordability(symbol: str, lot: float, acc: Any, info: Any, current_atr: float) -> Tuple[bool, str]:
     # Point 1: Sizing > 0
     if float(lot) <= 0.0:
         return False, "Point 1 Fail: Sizing <= 0 (Zero-Sizing Veto)"
 
-    # Point 2: Affordability Check
-    acc = await get_cached_account_info_async()
-    info = mt5.symbol_info(symbol)
     if acc is None or info is None:
         return False, "Point 2 Fail: Failed to fetch account/symbol info"
 
-    current_atr = calculate_structural_atr_d1(symbol, period=14)
+    # Point 2: Affordability Check
     point_val = info.trade_tick_value / (info.trade_tick_size / info.point) if info.trade_tick_size > 0 else info.trade_tick_value
     risk_budget = acc.balance * 0.02
     multiplier = get_structural_multiplier(symbol)
@@ -1040,12 +1021,26 @@ async def run_composite_preflight_checklist(
     if float(affordable_lot) < float(info.volume_min):
         return False, f"Point 2 Fail: Affordability pre-screen check failed ({affordable_lot:.4f} < broker min {info.volume_min})"
 
+    # Point 4: Ingestion Data Degraded (ATR Check)
+    if float(current_atr) <= 0.0:
+        return False, "Point 4 Fail: Ingestion data degraded (ATR <= 0)"
+
+    return True, "Passed"
+
+def _check_model_confidence(
+    symbol: str,
+    direction: str,
+    conviction: float,
+    xgb_p: float,
+    payload: dict,
+    is_starved: bool
+) -> Tuple[bool, str]:
     # Point 3: Data Quality Flag Assertion (Strict String Match)
     data_quality_flag = "PRISTINE"
     vrs = 1.0
     if payload is not None and isinstance(payload, dict):
         data_quality_flag = payload.get("data_quality_flag", "UNKNOWN")
-        vrs = payload.get("vrs", 1.0)
+        vrs = payload.get("vrs", payload.get("alpha_features", {}).get("vrs", 1.0))
     
     if data_quality_flag != "PRISTINE":
         if data_quality_flag == "DEGRADED":
@@ -1058,33 +1053,16 @@ async def run_composite_preflight_checklist(
         else:
             return False, f"Point 3 Fail: [HARD_VETO] [DATA_QUALITY_VETO] Data quality is {data_quality_flag} (expected PRISTINE)"
 
-    # Point 4: Ingestion Data Degraded (ATR Check)
-    if float(current_atr) <= 0.0:
-        return False, "Point 4 Fail: Ingestion data degraded (ATR <= 0)"
-
     # Point 5: P_blend Threshold (Volatility-Adjusted VAG Gate)
     norm_p = abs(conviction - 0.5) + 0.5
     high_vol_assets = {"NAS100", "US30", "SPX500", "SP500", "GER40", "NAS100.r", "XAUUSD", "XAGUSD", "GOLD", "SILVER"}
     
-    # Retrieve tick starvation flag from slow loop module if active
-    is_starved = False
-    if "sentinel_slow_loop" in sys.modules:
-        try:
-            is_starved = (getattr(sys.modules["sentinel_slow_loop"], "_TICK_STARVATION_DETECTED", False) == True)
-        except Exception:
-            pass
-        
-    if is_starved == True:
+    if is_starved:
         min_p = 0.75
     elif symbol.upper() in high_vol_assets:
         min_p = 0.72
     else:
         min_p = 0.68
-        
-    # Query Volatility Regime Score (VRS) from payload
-    vrs = 1.0
-    if payload is not None and isinstance(payload, dict):
-        vrs = payload.get("vrs", payload.get("alpha_features", {}).get("vrs", 1.0))
         
     # Calculate Volatility-Adjusted Gate
     if vrs < 0.8:
@@ -1112,10 +1090,13 @@ async def run_composite_preflight_checklist(
 
     # Point 8: Divergence Gate
     model_divergence = abs(kronos_conf - xgb_conf)
-    div_limit = 0.15 if is_starved == True else 0.30
+    div_limit = 0.15 if is_starved else 0.30
     if float(model_divergence) > float(div_limit):
         return False, f"Point 8 Fail: Model divergence {model_divergence:.3f} > limit {div_limit:.3f}"
 
+    return True, "Passed"
+
+def _check_regime_and_probability(symbol: str, wasserstein_state: str, is_index: bool) -> Tuple[bool, str]:
     # Point 9: Regime State Validity
     if wasserstein_state not in ["BULL", "BEAR", "RANGE", "TRENDING", "MEAN-REVERTING", "HIGH-VOLATILITY", "TREND"]:
         return False, f"Point 9 Fail: Invalid Wasserstein state {wasserstein_state}"
@@ -1129,17 +1110,26 @@ async def run_composite_preflight_checklist(
         hmm_prob = float(row["prob"])
     except:
         pass
-    sym_upper = symbol.upper()
-    is_index = (any(idx in sym_upper for idx in ["NAS100", "US30", "SP500", "SPX500", "GER40", "US2000", "HK50"]) == True)
-    min_regime_prob = 0.65 if is_index == True else 0.60
+    min_regime_prob = 0.65 if is_index else 0.60
     if float(hmm_prob) < float(min_regime_prob):
         return False, f"Point 10 Fail: [HARD_VETO] [REGIME_MINIMUM_VETO] HMM regime probability {hmm_prob:.3f} < required {min_regime_prob:.3f}"
 
+    return True, "Passed"
+
+async def _check_microstructure(
+    symbol: str,
+    direction: str,
+    current_atr: float,
+    conviction: float,
+    info: Any,
+    is_index: bool
+) -> Tuple[bool, str]:
+    sym_upper = symbol.upper()
     # Point 11: Zero-MFE Prevention (Rule 4.1)
     retries = 5
     momentum_confirmed = False
     tick = mt5.symbol_info_tick(symbol)
-    ticks_count = 8 if is_index == True else 5
+    ticks_count = 8 if is_index else 5
     if tick is not None:
         for attempt in range(retries):
             ticks = mt5.copy_ticks_from(symbol, datetime.now(), ticks_count, mt5.COPY_TICKS_ALL)
@@ -1173,10 +1163,6 @@ async def run_composite_preflight_checklist(
             return False, f"Point 12 Fail: Spread-to-ATR ratio {spread_atr_ratio:.4f} > limit {spread_atr_limit:.4f}"
 
     # Point 13: Minimum R:R Gate (Rule 4.3)
-    # v28.38 â€” Wall 8 Symmetric Swing Targeting override:
-    # When the physical SL anchors to a wide ATR multiplier (FOREX: 6Ã—, Indices/Crypto: 4Ã—),
-    # the conviction-scaled TP is overridden if it produces R:R < 1.0.
-    # TP_min is locked to 1.5Ã— the SL distance, guaranteeing minimum 1:1.5 R:R on all swing entries.
     multiplier = get_structural_multiplier(symbol)
     calculated_sl_dist = current_atr * multiplier
     broker_minimum_sl = (info.trade_stops_level * info.point) if info else 0.0001
@@ -1190,10 +1176,9 @@ async def run_composite_preflight_checklist(
     tp_multiplier = 2.0 + 2.0 * math.log10(1 + 9 * normalized_p)
     conviction_tp_dist = current_atr * tp_multiplier
 
-    # â”€â”€ Wall 8 v28.38: Symmetric Swing Targeting floor â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    SYMMETRIC_TP_RATIO = 1.5   # TP must be at least 1.5Ã— the SL distance
+    SYMMETRIC_TP_RATIO = 1.5
     symmetric_tp_floor = final_sl_dist * SYMMETRIC_TP_RATIO
-    if conviction_tp_dist < final_sl_dist:   # conviction TP < SL â†’ override
+    if conviction_tp_dist < final_sl_dist:
         tp_dist = symmetric_tp_floor
         logger.info(
             f"[{symbol}] [WALL8_SYMMETRIC_TP] Conviction TP ({conviction_tp_dist:.5f}) "
@@ -1203,28 +1188,43 @@ async def run_composite_preflight_checklist(
     else:
         tp_dist = max(conviction_tp_dist, symmetric_tp_floor)
 
-    min_rr = 2.2 if is_index == True else 1.5   # lowered from 1.8 â€” symmetric floor guarantees 1.5
+    min_rr = 2.2 if is_index else 1.5
     prospective_rr = tp_dist / (final_sl_dist + 1e-12)
     if float(prospective_rr) + 1e-5 < float(min_rr):
         return False, f"Point 13 Fail: Prospective R:R {prospective_rr:.2f} < required {min_rr:.2f} (post-symmetric-floor)"
 
+    return True, "Passed"
+
+def _check_macro_and_session(symbol: str) -> Tuple[bool, str]:
+    sym_upper = symbol.upper()
+
     # Point 14: JPY pair session open blackout (Rule 6.2)
     jpy_pairs = {"USDJPY", "GBPJPY", "EURJPY", "AUDJPY", "NZDJPY", "CHFJPY", "CADJPY"}
     if sym_upper in jpy_pairs:
-        if is_in_jpy_blackout() == True:
+        if is_in_jpy_blackout():
             return False, "Point 14 Fail: JPY pair session open blackout"
 
-    # Point 15: JPY pair dP/dt velocity kill switch (Rule 6.2)
-    # PURGED: Macro Swing invariant strictly bans dP/dt micro-velocity kills.
-
     # Point 16: Metals major USD release blackout (Rule 6.3)
-    if is_in_metals_macro_blackout(symbol) == True:
+    if is_in_metals_macro_blackout(symbol):
         return False, "Point 16 Fail: Metals major USD release blackout"
 
     # Point 17: Wall 5 Dynamic Tier Blackout
     is_blackout, veto_reason = is_wall5_macro_blackout(symbol)
-    if is_blackout == True:
+    if is_blackout:
         return False, f"Point 17 Fail: {veto_reason}"
+
+    return True, "Passed"
+
+async def _check_portfolio_risk(
+    symbol: str,
+    direction: str,
+    conviction: float,
+    acc: Any,
+    info: Any,
+    payload: dict,
+    is_index: bool
+) -> Tuple[bool, str]:
+    sym_upper = symbol.upper()
 
     # Point 18: Account Daily Drawdown (Rule 7.1)
     if float(await get_daily_drawdown_async(acc=acc)) >= 0.03:
@@ -1232,11 +1232,11 @@ async def run_composite_preflight_checklist(
 
     # Point 19: Consecutive Losses SRE Hard Pause (Rule 7.2)
     is_paused, time_left = is_consec_losses_paused()
-    if is_paused == True:
+    if is_paused:
         return False, f"Point 19 Fail: SRE Hard Pause active due to consecutive losses ({time_left:.1f}s remaining)"
 
     # Point 20: Index Minimum Equity Floor (Rule 7.3)
-    if is_index == True and float(acc.equity) < 2000.0:
+    if is_index and float(acc.equity) < 2000.0:
         return False, f"Point 20 Fail: Equity ${acc.equity:.2f} < $2000 floor for indices"
 
     # Point 21: Crypto Cluster Cap (v36.0 Triple-Barrier)
@@ -1277,6 +1277,65 @@ async def run_composite_preflight_checklist(
     is_fuzzing = payload.get("is_fuzzing", False) if payload else False
     if is_fuzzing:
         return False, "Fuzzing signal sandbox block"
+
+    return True, "Passed"
+
+async def run_composite_preflight_checklist(
+    symbol: str,
+    direction: str,
+    lot: float,
+    conviction: float,
+    vpin: float,
+    wasserstein_state: str,
+    xgb_p: float,
+    ddqn_p: float,
+    payload: dict = None,
+) -> Tuple[bool, str]:
+    """
+    Directive Omega: Layer 5 - Composite Pre-Flight Checklist.
+    Verifies 20 critical protections before dispatching order.
+    """
+    logger.info(f"[{symbol}] Running 20-point Composite Pre-Flight Checklist...")
+
+    # Shared Context Acquisition
+    acc = await get_cached_account_info_async()
+    info = mt5.symbol_info(symbol)
+    current_atr = calculate_structural_atr_d1(symbol, period=14)
+
+    is_starved = False
+    if "sentinel_slow_loop" in sys.modules:
+        try:
+            is_starved = (getattr(sys.modules["sentinel_slow_loop"], "_TICK_STARVATION_DETECTED", False) == True)
+        except Exception:
+            pass
+
+    # Shared Context: Index check
+    sym_upper = symbol.upper()
+    is_index = any(idx in sym_upper for idx in ["NAS100", "US30", "SP500", "SPX500", "GER40", "US2000", "HK50"])
+
+    # 1. Sizing and Affordability
+    passed, reason = _check_sizing_and_affordability(symbol, lot, acc, info, current_atr)
+    if not passed: return False, reason
+
+    # 2. Model Confidence and Data Quality
+    passed, reason = _check_model_confidence(symbol, direction, conviction, xgb_p, payload, is_starved)
+    if not passed: return False, reason
+
+    # 3. Regime State and Probability
+    passed, reason = _check_regime_and_probability(symbol, wasserstein_state, is_index)
+    if not passed: return False, reason
+
+    # 4. Execution Microstructure
+    passed, reason = await _check_microstructure(symbol, direction, current_atr, conviction, info, is_index)
+    if not passed: return False, reason
+
+    # 5. Macro and Session Blackouts
+    passed, reason = _check_macro_and_session(symbol)
+    if not passed: return False, reason
+
+    # 6. Portfolio and Account Risk
+    passed, reason = await _check_portfolio_risk(symbol, direction, conviction, acc, info, payload, is_index)
+    if not passed: return False, reason
 
     logger.info(f"[{symbol}] 20-point Composite Pre-Flight Checklist PASSED successfully!")
     return True, "Passed"
