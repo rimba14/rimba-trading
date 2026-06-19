@@ -14,6 +14,7 @@ import asyncio
 import logging
 import sys
 import io
+import re
 
 # Force UTF-8 armor on standard outputs to absolutely prevent charmap encoding errors
 if sys.stdout.encoding != 'utf-8':
@@ -358,6 +359,7 @@ def startup_event():
     # Tripwire 3: Use psutil to scan for competing sentinel Python processes. Log a critical warning if sentinel_pids > 0.
     try:
         import psutil
+        DAEMON_RE = re.compile(r'fastapi_sniper\.py|sentinel_slow_loop\.py|profit_manager\.py')
         current_pid = os.getpid()
         competing = []
         for proc in psutil.process_iter(['pid', 'cmdline']):
@@ -367,7 +369,7 @@ def startup_event():
                 cmd = proc.info.get('cmdline') or []
                 cmd_str = " ".join(cmd)
                 # Match sentinel running daemons
-                if any(s in cmd_str for s in ['fastapi_sniper.py', 'sentinel_slow_loop.py', 'profit_manager.py']):
+                if DAEMON_RE.search(cmd_str):
                     competing.append(proc.pid)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
