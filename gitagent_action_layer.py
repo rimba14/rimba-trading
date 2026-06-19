@@ -5,6 +5,7 @@ import timesfm_bridge
 import pandas as pd
 import os
 import time
+from pathlib import Path
 from profit_manager_v28_34 import get_safe_atr
 from gitagent_types import ProposedTradePayload
 from verification_layer import underwriter
@@ -22,18 +23,19 @@ class ActionLayer:
         self.ban_list = self._load_ban_list()
 
     def _load_ban_list(self):
-        ban_list = []
+        """
+        Loads the toxic asset ban list from the TRADING_WIKI.md file.
+        Uses list comprehension for efficient parsing and pathlib for robust path handling.
+        """
+        wiki_path = Path("C:/Sentinel_Project/TRADING_WIKI.md")
+        if not wiki_path.exists():
+            return []
         try:
-            wiki_path = "C:\\Sentinel_Project\\TRADING_WIKI.md"
-            if os.path.exists(wiki_path):
-                with open(wiki_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        if "⚠️ TOXIC" in line:
-                            sym_match = line.split("**")[1] if "**" in line else None
-                            if sym_match: ban_list.append(sym_match)
+            with wiki_path.open("r", encoding="utf-8") as f:
+                return [line.split("**")[1] for line in f if "⚠️ TOXIC" in line and "**" in line]
         except Exception as e:
             print(f"[ACTION_ERR] Failed to load BAN_LIST: {e}")
-        return ban_list
+            return []
 
     def check_risk_gate(self, symbol):
         """Mandatory risk audit before any execution."""
@@ -247,11 +249,7 @@ class ActionLayer:
 
 # Singleton Instance
 _ACTION_LAYER = ActionLayer()
-def get_action_layer(): return _ACTION_LAYER
 
-# Singleton Instance
-
-_ACTION_LAYER = ActionLayer()
 
 def get_action_layer():
     return _ACTION_LAYER
