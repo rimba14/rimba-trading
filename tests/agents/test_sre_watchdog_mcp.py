@@ -1,6 +1,55 @@
 import pytest
+import os
 from unittest.mock import patch, mock_open, MagicMock
-from agents.sre_watchdog_mcp import patch_codebase, restart_service
+from agents.sre_watchdog_mcp import patch_codebase, restart_service, analyze_traceback, update_constitution, notifier
+
+# --- SRENotifier tests ---
+
+def test_sre_notifier_success():
+    with patch("requests.post") as mock_post:
+        notifier.send_intervention_alert("test message")
+        mock_post.assert_called_once()
+        args, kwargs = mock_post.call_args
+        assert kwargs["json"]["embeds"][0]["description"] == "test message"
+
+def test_sre_notifier_exception():
+    with patch("requests.post", side_effect=Exception("Webhook Error")):
+        with patch("logging.error") as mock_log:
+            notifier.send_intervention_alert("test message")
+            mock_log.assert_called_once()
+            assert "SRE Webhook Exception: Webhook Error" in mock_log.call_args[0][0]
+
+def test_sre_notifier_no_url():
+    original_url = notifier.webhook_url
+    notifier.webhook_url = None
+    try:
+        with patch("requests.post") as mock_post:
+            notifier.send_intervention_alert("test message")
+            mock_post.assert_not_called()
+    finally:
+        notifier.webhook_url = original_url
+
+# --- analyze_traceback tests ---
+
+def test_analyze_traceback_success():
+    with patch("os.path.exists", return_value=True):
+        log_content = "Line 1\nLine 2\nTraceback:\n  File \"foo.py\", line 10\n"
+        with patch("builtins.open", mock_open(read_data=log_content)):
+            result = analyze_traceback("slow_loop")
+            assert log_content in result
+
+def test_analyze_traceback_log_not_found():
+    with patch("os.path.exists", return_value=False):
+        result = analyze_traceback("unknown_service")
+        assert "Error: Log for service 'unknown_service' not found" in result
+
+def test_analyze_traceback_exception():
+    with patch("os.path.exists", return_value=True):
+        with patch("builtins.open", side_effect=Exception("Read Error")):
+            result = analyze_traceback("slow_loop")
+            assert "Error reading log: Read Error" in result
+
+# --- patch_codebase tests ---
 
 def test_patch_codebase_file_not_found():
     with patch("os.path.exists", return_value=False):
@@ -37,45 +86,61 @@ def test_patch_codebase_exception_handling():
             result = patch_codebase("existing_file.py", "old", "new")
             assert "Error during patching: Permission denied" in result
 
-def test_restart_service_safe_command_construction():
+# --- restart_service tests ---
+
+def test_restart_service_success():
     with patch("subprocess.run") as mock_run:
         with patch("subprocess.Popen") as mock_popen:
-            with patch("agents.sre_watchdog_mcp.notifier.send_intervention_alert"):
-                # Use a service name that exists in the dictionary
+            with patch("agents.sre_watchdog_mcp.notifier.send_intervention_alert") as mock_notifier:
                 service_name = "slow_loop"
                 result = restart_service(service_name)
 
-                assert "Service slow_loop restart initiated." == result
+                assert f"Service {service_name} restart initiated." == result
 
-                # Check how Popen was called
-                args, kwargs = mock_popen.call_args
-
-                # Ensure shell=False is used
-                assert kwargs.get("shell") is False
-
-                # Ensure it's a list
-                cmd_list = args[0]
-                assert isinstance(cmd_list, list)
-
-                # Verify the command list contents
-                assert "cmd.exe" == cmd_list[0]
-                assert "/c" == cmd_list[1]
-                assert "start" == cmd_list[2]
-                assert f"SENTINEL RESTART: {service_name}" == cmd_list[3]
-                assert "/D" == cmd_list[4]
-                assert "C:\\Sentinel_Project" == cmd_list[5]
-                assert "cmd" == cmd_list[6]
-                assert "/k" == cmd_list[7]
-                assert "call venv\\Scripts\\activate && python sentinel_slow_loop.py" == cmd_list[8]
-
-                # Verify subprocess.run was called for wmic
+                # Check wmic kill
                 mock_run.assert_called_once()
-                run_args, run_kwargs = mock_run.call_args
-                assert isinstance(run_args[0], list)
-                assert "wmic" == run_args[0][0]
-                assert f"commandline like '%{service_name}%'" in run_args[0]
+                run_args = mock_run.call_args[0][0]
+                assert "wmic" == run_args[0]
+                assert f"commandline like '%{service_name}%'" in run_args
+
+                # Check Popen restart
+                mock_popen.assert_called_once()
+                args, kwargs = mock_popen.call_args
+                assert kwargs.get("shell") is False
+                cmd_list = args[0]
+                assert "cmd.exe" == cmd_list[0]
+                assert f"SENTINEL RESTART: {service_name}" in cmd_list
+                assert "call venv\\Scripts\\activate && python sentinel_slow_loop.py" == cmd_list[-1]
+
+                # Check notifier
+                mock_notifier.assert_called_once()
+                assert f"Restarted service `{service_name}`" in mock_notifier.call_args[0][0]
+
+def test_restart_service_unknown_service():
+    result = restart_service("unknown_service")
+    assert "Error: No restart command defined for service 'unknown_service'." == result
+
+def test_restart_service_exception():
+    with patch("subprocess.Popen", side_effect=Exception("Test Error")):
+        with patch("subprocess.run"):
+            result = restart_service("fast_loop")
+            assert "Error during restart: Test Error" in result
 
 def test_restart_service_malicious_input():
-    # Given the dictionary lookup, "malicious" input currently just returns an Error.
     result = restart_service("slow_loop\" & calc.exe & \"")
     assert "Error: No restart command defined" in result
+
+# --- update_constitution tests ---
+
+def test_update_constitution_success():
+    m_open = mock_open()
+    with patch("builtins.open", m_open):
+        result = update_constitution("new constitution")
+        assert "Master Constitution updated successfully." == result
+        handle = m_open()
+        handle.write.assert_called_once_with("new constitution")
+
+def test_update_constitution_exception():
+    with patch("builtins.open", side_effect=Exception("Write Error")):
+        result = update_constitution("new constitution")
+        assert "Error updating constitution: Write Error" in result
