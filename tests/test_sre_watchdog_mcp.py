@@ -1,6 +1,7 @@
 import pytest
-from unittest.mock import patch, MagicMock
-from agents.sre_watchdog_mcp import restart_service
+from unittest.mock import patch, MagicMock, mock_open
+import os
+from agents.sre_watchdog_mcp import restart_service, analyze_traceback
 
 def test_restart_service_success():
     # Mock subprocess.run for the kill command
@@ -43,3 +44,33 @@ def test_restart_service_exception():
             result = restart_service("fast_loop")
 
             assert "Error during restart: Test Error" in result
+
+def test_analyze_traceback_service_not_found():
+    result = analyze_traceback("non_existent_service")
+    assert "Error: Log for service 'non_existent_service' not found" in result
+
+def test_analyze_traceback_file_not_found():
+    with patch("agents.sre_watchdog_mcp.SERVICE_LOGS", {"test_service": "/tmp/non_existent_log.log"}):
+        with patch("os.path.exists", return_value=False):
+            result = analyze_traceback("test_service")
+            assert "Error: Log for service 'test_service' not found" in result
+
+def test_analyze_traceback_success():
+    # Simulate 60 lines of log content
+    mock_lines = [f"line {i}\n" for i in range(60)]
+
+    with patch("agents.sre_watchdog_mcp.SERVICE_LOGS", {"test_service": "/tmp/test.log"}):
+        with patch("os.path.exists", return_value=True):
+            with patch("builtins.open", mock_open(read_data="".join(mock_lines))):
+                result = analyze_traceback("test_service")
+                lines = result.splitlines()
+                assert len(lines) == 50
+                assert lines[0] == "line 10"
+                assert lines[-1] == "line 59"
+
+def test_analyze_traceback_exception():
+    with patch("agents.sre_watchdog_mcp.SERVICE_LOGS", {"test_service": "/tmp/test.log"}):
+        with patch("os.path.exists", return_value=True):
+            with patch("builtins.open", side_effect=IOError("Permission denied")):
+                result = analyze_traceback("test_service")
+                assert "Error reading log: Permission denied" in result
