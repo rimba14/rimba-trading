@@ -1506,6 +1506,11 @@ class FeishuAdapter(BasePlatformAdapter):
                 return False
 
             self._loop = asyncio.get_running_loop()
+            with self._pending_inbound_lock:
+                if self._pending_inbound_events and not self._pending_drain_scheduled:
+                    self._pending_drain_scheduled = True
+                    asyncio.create_task(self._drain_pending_inbound_events())
+
             await self._connect_with_retry()
             self._mark_connected()
             logger.info("[Feishu] Connected in %s mode (%s)", self._connection_mode, self._domain_name)
@@ -2020,11 +2025,19 @@ class FeishuAdapter(BasePlatformAdapter):
         if not self._loop_accepts_callbacks(loop):
             start_drainer = self._enqueue_pending_inbound_event(data)
             if start_drainer:
-                threading.Thread(
-                    target=self._drain_pending_inbound_events,
-                    name="feishu-pending-inbound-drainer",
-                    daemon=True,
-                ).start()
+                if loop:
+                    try:
+                        loop.call_soon_threadsafe(
+                            lambda: asyncio.create_task(self._drain_pending_inbound_events())
+                        )
+                    except RuntimeError:
+                        # Loop not yet running; connect() will pick up the queued events.
+                        with self._pending_inbound_lock:
+                            self._pending_drain_scheduled = False
+                else:
+                    # No loop yet. connect() will pick up the queued events.
+                    with self._pending_inbound_lock:
+                        self._pending_drain_scheduled = False
             return
         future = asyncio.run_coroutine_threadsafe(
             self._handle_message_event_data(data),
@@ -2067,10 +2080,10 @@ class FeishuAdapter(BasePlatformAdapter):
         )
         return should_start
 
-    def _drain_pending_inbound_events(self) -> None:
+    async def _drain_pending_inbound_events(self) -> None:
         """Replay queued inbound events once the adapter loop is ready.
 
-        Runs in a dedicated daemon thread. Polls ``_running`` and
+        Runs as an async task on the main loop. Polls ``_running`` and
         ``_loop_accepts_callbacks`` until events can be dispatched or the
         adapter shuts down. A single drainer handles the entire queue;
         concurrent ``_on_message_event`` calls just append.
@@ -2107,13 +2120,11 @@ class FeishuAdapter(BasePlatformAdapter):
                     requeue: List[Any] = []
                     for event in batch:
                         try:
-                            fut = asyncio.run_coroutine_threadsafe(
-                                self._handle_message_event_data(event),
-                                loop,
-                            )
-                            fut.add_done_callback(self._log_background_failure)
+                            # We are already on the loop, so create_task is safe.
+                            task = asyncio.create_task(self._handle_message_event_data(event))
+                            task.add_done_callback(self._log_background_failure)
                             dispatched += 1
-                        except RuntimeError:
+                        except (RuntimeError, Exception):
                             # Loop closed between check and submit — requeue
                             # and poll again.
                             requeue.append(event)
@@ -2144,7 +2155,7 @@ class FeishuAdapter(BasePlatformAdapter):
                         dropped,
                     )
                     return
-                time.sleep(poll_interval)
+                await asyncio.sleep(poll_interval)
                 waited += poll_interval
         finally:
             with self._pending_inbound_lock:
