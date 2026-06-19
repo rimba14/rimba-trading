@@ -1,6 +1,7 @@
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, patch, mock_open
 import sys
+import json
 
 # Mock dependencies before importing the module
 sys.modules['MetaTrader5'] = MagicMock()
@@ -152,3 +153,39 @@ def test_calculate_kelly_lot_size_math_variation():
             point=0.0001
         )
         assert pytest.approx(lots) == 2.0
+
+def test_get_dynamic_risk_params_success():
+    mock_data = {
+        "epistemic_gate": 0.85,
+        "kelly_fraction": 0.2,
+        "virtual_sl_multiplier": 5.0
+    }
+    m = mock_open(read_data=json.dumps(mock_data))
+    with patch("builtins.open", m):
+        params = te.get_dynamic_risk_params()
+        assert params["epistemic_gate"] == 0.85
+        assert params["kelly_fraction"] == 0.2
+        assert params["virtual_sl_multiplier"] == 5.0
+
+def test_get_dynamic_risk_params_file_not_found():
+    with patch("builtins.open", side_effect=FileNotFoundError):
+        params = te.get_dynamic_risk_params()
+        assert params["epistemic_gate"] == te.MIN_CONVICTION_GATE
+        assert params["kelly_fraction"] == te.KELLY_FRACTION
+        assert params["virtual_sl_multiplier"] is None
+
+def test_get_dynamic_risk_params_malformed_json():
+    m = mock_open(read_data="invalid json")
+    with patch("builtins.open", m):
+        with patch("agents.trade_executor_mcp.json.load", side_effect=json.JSONDecodeError("msg", "doc", 0)):
+            params = te.get_dynamic_risk_params()
+            assert params["epistemic_gate"] == te.MIN_CONVICTION_GATE
+            assert params["kelly_fraction"] == te.KELLY_FRACTION
+            assert params["virtual_sl_multiplier"] is None
+
+def test_get_dynamic_risk_params_general_exception():
+    with patch("builtins.open", side_effect=Exception("Generic error")):
+        params = te.get_dynamic_risk_params()
+        assert params["epistemic_gate"] == te.MIN_CONVICTION_GATE
+        assert params["kelly_fraction"] == te.KELLY_FRACTION
+        assert params["virtual_sl_multiplier"] is None
