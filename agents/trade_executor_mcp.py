@@ -1,8 +1,10 @@
 import MetaTrader5 as mt5
 import json
 import logging
+import os
 import sys
 import time
+from datetime import datetime
 from typing import Dict, Any
 from mcp.server.fastmcp import FastMCP
 
@@ -107,12 +109,17 @@ def calculate_kelly_lot_size(p: float, equity: float, sl_points: float, tick_val
     Directive 2: Quarter-Kelly Sizing Calculation.
     f* = (p - (q/b)) * 0.25. Assuming b=1.5 for risk/reward.
     """
+    if equity <= 0: return 0.0
+    if sl_points <= 0: return 0.0
+
     params = get_dynamic_risk_params()
     
-    p_val = p if p > 0.5 else (1.0 - p)
+    p_val = p
     q_val = 1.0 - p_val
     b = 1.5
     f_star = p_val - (q_val / b)
+
+    if f_star <= 0: return 0.0
     
     # Apply the dynamic Kelly suppressing fraction
     f_star *= params["kelly_fraction"]
@@ -120,8 +127,6 @@ def calculate_kelly_lot_size(p: float, equity: float, sl_points: float, tick_val
     # Hard Risk Cap (2.0%)
     f_star = min(f_star, MAX_RISK_PER_TRADE)
     risk_dollars = equity * f_star
-    
-    if sl_points <= 0: return 0.0
     
     # Convert risk to lots
     # Risk = Lots * sl_points * (tick_value / tick_size)
@@ -205,7 +210,7 @@ def execute_trade(symbol: str, kronos_conviction: float, hmm_regime: str) -> str
         
         # 5. Kelly Lot Sizing
         lots = calculate_kelly_lot_size(
-            p=kronos_conviction, 
+            p=conv_score,
             equity=account.equity, 
             sl_points=safe_sl_distance,
             tick_value=info.trade_tick_value,
