@@ -4,6 +4,8 @@ import time
 import logging
 import subprocess
 import random
+import glob
+import guardrail_lifecycle
 
 from sentinel_config import PHOTONIC_FABRIC_ACTIVE
 
@@ -148,74 +150,90 @@ def monitor_photonic_health():
 
 LAST_RETROSPECTIVE_CHECK = 0
 
-def process_retrospective_decision_logs():
+def _should_run_retrospective():
+    """Checks if enough time has passed to run the retrospective evaluation."""
     global LAST_RETROSPECTIVE_CHECK
-    import os, json, time, glob, random
-    import guardrail_lifecycle
-    
-    # Run based on RETROSPECTIVE_POLL_RATE_HOURS
     poll_seconds = getattr(guardrail_lifecycle, 'RETROSPECTIVE_POLL_RATE_HOURS', 4) * 3600
     if time.time() - LAST_RETROSPECTIVE_CHECK < poll_seconds:
-        return
+        return False
     LAST_RETROSPECTIVE_CHECK = time.time()
-    
-    trails_dir = os.path.join(os.path.dirname(__file__), "data", "decision_trails")
-    if not os.path.exists(trails_dir):
-        return
-        
-    now = time.time()
+    return True
+
+def _process_single_trail_file(filepath, now):
+    """Processes a single decision trail file and returns updated data and P&L."""
     forty_eight_hours = 48 * 3600
+    with open(filepath, "r") as f:
+        data = json.load(f)
     
-    macro_vetoes = 0
-    macro_false_positives = 0
-    entropy_active_count = 0
-    entropy_ic_sum = 0.0
+    pnl = data.get("final_pnl_outcome")
     
+    if not data.get("processed_by_hermes"):
+        log_time = data.get("timestamp_map", {}).get("unix", 0)
+        if now - log_time > forty_eight_hours:
+            # Mock P&L fetch for new files
+            pnl = random.uniform(-10, 10)
+            data["final_pnl_outcome"] = pnl
+            data["processed_by_hermes"] = True
+            
+            with open(filepath, "w") as f:
+                json.dump(data, f, indent=4)
+            logging.info(f"[HERMES] Processed retrospective decision profile: {filepath}")
+            
+    return data, pnl
+
+def _accumulate_retrospective_metrics(trails_dir, now):
+    """Accumulates metrics from all decision trail files in the directory."""
+    metrics = {
+        "macro_vetoes": 0,
+        "macro_false_positives": 0,
+        "entropy_active_count": 0,
+        "entropy_ic_sum": 0.0
+    }
+
     for filepath in glob.glob(os.path.join(trails_dir, "*.json")):
         try:
-            with open(filepath, "r") as f:
-                data = json.load(f)
-            
-            # Map existing final_pnl_outcome for historical evaluation
-            pnl = data.get("final_pnl_outcome")
-            
-            if not data.get("processed_by_hermes"):
-                log_time = data.get("timestamp_map", {}).get("unix", 0)
-                if now - log_time > forty_eight_hours:
-                    # Mock P&L fetch for new files
-                    pnl = random.uniform(-10, 10)
-                    data["final_pnl_outcome"] = pnl
-                    data["processed_by_hermes"] = True
-                    
-                    with open(filepath, "w") as f:
-                        json.dump(data, f, indent=4)
-                    logging.info(f"[HERMES] Processed retrospective decision profile: {filepath}")
+            data, pnl = _process_single_trail_file(filepath, now)
             
             # Accumulate metrics for SRE evaluation window (Idiot Index calculation)
             if pnl is not None:
                 guardrails = data.get("guardrail_states", {})
                 if guardrails.get("macro_veto"):
-                    macro_vetoes += 1
+                    metrics["macro_vetoes"] += 1
                     if pnl > 0: # Vetoed a profitable trade
-                        macro_false_positives += 1
+                        metrics["macro_false_positives"] += 1
                 if guardrails.get("entropy_blocker_active"):
-                    entropy_active_count += 1
-                    entropy_ic_sum += (pnl * 0.01) # Mock IC proxy
+                    metrics["entropy_active_count"] += 1
+                    metrics["entropy_ic_sum"] += (pnl * 0.01) # Mock IC proxy
                     
         except Exception as e:
             logging.error(f"[HERMES] Failed to process decision log {filepath}: {e}")
 
-    # Enforce Decay Actions via guardrail_lifecycle
+    return metrics
+
+def _enforce_lifecycle_rules(metrics, now):
+    """Enforces module lifecycle rules based on accumulated metrics."""
     # Simulating module creation timestamps (e.g., 30 days ago) for evaluation
     mock_creation_time = now - (30 * 86400)
     
-    if macro_vetoes > 0:
-        fp_rate = macro_false_positives / macro_vetoes
+    if metrics["macro_vetoes"] > 0:
+        fp_rate = metrics["macro_false_positives"] / metrics["macro_vetoes"]
         guardrail_lifecycle.check_module_lifecycle("macro_gate", fp_rate, mock_creation_time)
         
-    if entropy_active_count > 0:
-        rolling_ic = entropy_ic_sum / entropy_active_count
+    if metrics["entropy_active_count"] > 0:
+        rolling_ic = metrics["entropy_ic_sum"] / metrics["entropy_active_count"]
         guardrail_lifecycle.check_module_lifecycle("entropy_gate", rolling_ic, mock_creation_time)
+
+def process_retrospective_decision_logs():
+    if not _should_run_retrospective():
+        return
+
+    trails_dir = os.path.join(os.path.dirname(__file__), "data", "decision_trails")
+    if not os.path.exists(trails_dir):
+        return
+
+    now = time.time()
+    metrics = _accumulate_retrospective_metrics(trails_dir, now)
+    _enforce_lifecycle_rules(metrics, now)
 
 if __name__ == "__main__":
     logging.info("Hermes Orchestrator (Sandbox Delegation Node + LEAP Runtime) Started.")
