@@ -6,6 +6,9 @@ import psutil
 import MetaTrader5 as mt5
 from constants import SENTINEL_VERSION
 
+# Membership checks against lists are O(n). A static tuple avoids re-allocation.
+TARGET_DAEMONS = ('sentinel_slow_loop', 'fastapi_sniper', 'profit_manager', 'risk_agent')
+
 def initialize_git_handshake():
     """Calculate and write the active git hash to secure handshake."""
     print("\n[INIT] Initializing version handshake...")
@@ -30,8 +33,8 @@ def purge_legacy_daemons():
                 continue
             cmd = proc.info.get('cmdline') or []
             cmd_str = " ".join(cmd)
-            # Find and SIGKILL fastapi_sniper, profit_manager, sentinel_slow_loop, risk_agent
-            if any(daemon in cmd_str for daemon in ['sentinel_slow_loop', 'fastapi_sniper', 'profit_manager', 'risk_agent']):
+            # Find and SIGKILL legacy trading daemons using optimized membership check
+            if any(daemon in cmd_str for daemon in TARGET_DAEMONS):
                 print(f"[PURGE] Forcefully terminating legacy process {proc.pid}: {proc.name()} ({cmd_str})")
                 proc.kill()
                 purged_count += 1
