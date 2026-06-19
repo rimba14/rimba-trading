@@ -1,4 +1,3 @@
-import numpy as np
 import json
 import os
 import time
@@ -15,23 +14,38 @@ class EvolutionaryConsensusRegistry:
         self.proposals = ["ACCURACY_WEIGHTED", "MAX_CONVICTION", "SHAP_FILTERED"]
         self.registry = self._load_or_init_registry()
 
-    def _load_or_init_registry(self) -> Dict[str, float]:
-        # Ensure directories exist
+    def _ensure_storage_dir(self) -> None:
+        """Ensures the directory for storage_path exists."""
         os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
-        
+
+    def _read_storage(self) -> dict:
+        """Reads and returns the storage JSON data."""
         if os.path.exists(self.storage_path):
             try:
                 with open(self.storage_path, 'r') as f:
-                    data = json.load(f)
-                    # Merge default Elo if new proposals are added
-                    registry = {prop: self.base_elo for prop in self.proposals}
-                    for k, v in data.get("ratings", data).items():
-                        if k in registry:
-                            registry[k] = float(v)
-                    return registry
+                    return json.load(f)
             except Exception:
                 pass
-        return {prop: self.base_elo for prop in self.proposals}
+        return {}
+
+    def _write_storage(self, data: dict) -> None:
+        """Writes data to storage as JSON."""
+        try:
+            self._ensure_storage_dir()
+            with open(self.storage_path, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    def _load_or_init_registry(self) -> Dict[str, float]:
+        self._ensure_storage_dir()
+        data = self._read_storage()
+        # Merge default Elo if new proposals are added
+        registry = {prop: self.base_elo for prop in self.proposals}
+        for k, v in data.get("ratings", data).items():
+            if k in registry:
+                registry[k] = float(v)
+        return registry
 
     def get_highest_elo_proposal(self) -> str:
         """Determines the active consensus routine based on the strongest candidate."""
@@ -54,49 +68,32 @@ class EvolutionaryConsensusRegistry:
         self._save_registry()
 
     def _save_registry(self) -> None:
-        try:
-            history_data = []
-            if os.path.exists(self.storage_path):
-                with open(self.storage_path, 'r') as f:
-                    old_data = json.load(f)
-                    if isinstance(old_data, dict) and "history" in old_data:
-                        history_data = old_data["history"]
-            
-            with open(self.storage_path, 'w') as f:
-                json.dump({"ratings": self.registry, "history": history_data}, f, indent=2)
-        except Exception:
-            pass
+        data = self._read_storage()
+        history_data = data.get("history", [])
+        self._write_storage({"ratings": self.registry, "history": history_data})
 
     def record_prediction(self, symbol: str, entry_price: float, proposals_predictions: Dict[str, float]) -> None:
         """
         Records proposal prediction values for post-realization Elo adjustments.
         proposals_predictions maps proposal_name -> conviction_value (e.g. 0.0 to 1.0)
         """
-        try:
-            history_data = []
-            if os.path.exists(self.storage_path):
-                with open(self.storage_path, 'r') as f:
-                    old_data = json.load(f)
-                    if isinstance(old_data, dict) and "history" in old_data:
-                        history_data = old_data["history"]
+        data = self._read_storage()
+        history_data = data.get("history", [])
+
+        new_pred = {
+            "timestamp": time.time(),
+            "symbol": symbol,
+            "entry_price": entry_price,
+            "predictions": proposals_predictions,
+            "resolved": False
+        }
+        history_data.append(new_pred)
+
+        # Keep history capped to last 500 records
+        if len(history_data) > 500:
+            history_data = history_data[-500:]
             
-            new_pred = {
-                "timestamp": time.time(),
-                "symbol": symbol,
-                "entry_price": entry_price,
-                "predictions": proposals_predictions,
-                "resolved": False
-            }
-            history_data.append(new_pred)
-            
-            # Keep history capped to last 500 records
-            if len(history_data) > 500:
-                history_data = history_data[-500:]
-                
-            with open(self.storage_path, 'w') as f:
-                json.dump({"ratings": self.registry, "history": history_data}, f, indent=2)
-        except Exception:
-            pass
+        self._write_storage({"ratings": self.registry, "history": history_data})
 
     def evaluate_pending_predictions(self) -> None:
         """
@@ -105,68 +102,59 @@ class EvolutionaryConsensusRegistry:
         """
         import MetaTrader5 as mt5
         
-        if not os.path.exists(self.storage_path):
+        data = self._read_storage()
+        history = data.get("history", [])
+        if not history:
             return
             
-        try:
-            with open(self.storage_path, 'r') as f:
-                data = json.load(f)
+        # Filter for unresolved predictions that are at least 300 seconds old
+        now = time.time()
+        pending = [h for h in history if not h.get("resolved", False) and now - h["timestamp"] >= 300]
+        if not pending:
+            return
             
-            history = data.get("history", [])
-            if not history:
-                return
+        updated = False
+        for p in pending:
+            sym = p["symbol"]
+            entry = p["entry_price"]
+            preds = p["predictions"]
+
+            # Fetch current tick price
+            tick = mt5.symbol_info_tick(sym)
+            if not tick:
+                continue
                 
-            # Filter for unresolved predictions that are at least 300 seconds old
-            now = time.time()
-            pending = [h for h in history if not h.get("resolved", False) and now - h["timestamp"] >= 300]
-            if not pending:
-                return
-                
-            updated = False
-            for p in pending:
-                sym = p["symbol"]
-                entry = p["entry_price"]
-                preds = p["predictions"]
-                
-                # Fetch current tick price
-                tick = mt5.symbol_info_tick(sym)
-                if not tick:
-                    continue
-                    
-                current_price = (tick.ask + tick.bid) / 2.0
-                price_change = current_price - entry
-                
-                # Determine realized direction
-                if abs(price_change) < (entry * 1e-5): # Negligible change
-                    p["resolved"] = True
-                    updated = True
-                    continue
-                    
-                realized_buy = price_change > 0
-                
-                # Grade proposals
-                correct_proposals = []
-                incorrect_proposals = []
-                for prop, val in preds.items():
-                    pred_buy = val >= 0.5
-                    if pred_buy == realized_buy:
-                        correct_proposals.append(prop)
-                    else:
-                        incorrect_proposals.append(prop)
-                        
-                # Perform Elo matchups
-                for winner in correct_proposals:
-                    for loser in incorrect_proposals:
-                        self.update_elo_rating(winner, loser, k_factor=16.0)
-                        
+            current_price = (tick.ask + tick.bid) / 2.0
+            price_change = current_price - entry
+
+            # Determine realized direction
+            if abs(price_change) < (entry * 1e-5): # Negligible change
                 p["resolved"] = True
                 updated = True
+                continue
                 
-            if updated:
-                with open(self.storage_path, 'w') as f:
-                    json.dump({"ratings": self.registry, "history": history}, f, indent=2)
-        except Exception:
-            pass
+            realized_buy = price_change > 0
+
+            # Grade proposals
+            correct_proposals = []
+            incorrect_proposals = []
+            for prop, val in preds.items():
+                pred_buy = val >= 0.5
+                if pred_buy == realized_buy:
+                    correct_proposals.append(prop)
+                else:
+                    incorrect_proposals.append(prop)
+
+            # Perform Elo matchups
+            for winner in correct_proposals:
+                for loser in incorrect_proposals:
+                    self.update_elo_rating(winner, loser, k_factor=16.0)
+
+            p["resolved"] = True
+            updated = True
+
+        if updated:
+            self._write_storage({"ratings": self.registry, "history": history})
 
 if __name__ == "__main__":
     matrix = EvolutionaryConsensusRegistry()
