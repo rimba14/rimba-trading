@@ -21,18 +21,21 @@ def get_skeleton(file_path):
     except Exception as e:
         return [f"ERR: {e}"]
 
+EXCLUDE_DIRS = {".venv", "venv", "__pycache__", ".git", ".agents", ".gemini", "AITEMP", "Program Files", "Windows"}
+
 def main():
     py_files = []
-    for root, dirs, files in os.walk("C:\\Sentinel_Project\\\"):
-        if any(x in root for x in [".venv", "venv", "__pycache__", ".git", ".agents", ".gemini", "AITEMP", "Program Files", "Windows"]):
-            continue
+    for root, dirs, files in os.walk("C:\\Sentinel_Project\\"):
+        # Prune excluded directories to avoid unnecessary traversal
+        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+
         for file in files:
             if file.endswith(".py"):
                 py_files.append(os.path.join(root, file))
     
-    with open("C:\\Sentinel_Project\\\architecture_skeleton.txt", "w", encoding="utf-8") as f:
+    with open("C:\\Sentinel_Project\\architecture_skeleton.txt", "w", encoding="utf-8") as f:
         for py_file in sorted(py_files):
-            rel_path = os.path.relpath(py_file, "C:\\Sentinel_Project\\\")
+            rel_path = os.path.relpath(py_file, "C:\\Sentinel_Project\\")
             f.write(f"\nFILE: {rel_path}\n")
             # Heuristic for purpose: first docstring or first 100 chars
             try:
