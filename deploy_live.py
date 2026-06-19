@@ -7,9 +7,15 @@ import MetaTrader5 as mt5
 from constants import SENTINEL_VERSION
 
 def initialize_git_handshake():
-    """Calculate and write the active git hash to secure handshake."""
-    print("\n[INIT] Initializing version handshake...")
+    """Phase 1: Validates repo integrity and calculates active git hash."""
+    print("\n[PHASE 1] Initializing Git Handshake & Preflight Checks...")
     try:
+        # Check uncommitted changes
+        status = subprocess.check_output(['git', 'status', '--porcelain']).decode()
+        if status:
+            print("WARNING: Uncommitted changes detected in repo.")
+
+        # Calculate and write the active git hash to secure handshake
         active_hash = subprocess.check_output(["git", "rev-parse", "HEAD"]).strip().decode("utf-8")
         hash_file = "C:/Sentinel_Project/data/active_git_hash.txt"
         os.makedirs(os.path.dirname(hash_file), exist_ok=True)
@@ -17,7 +23,7 @@ def initialize_git_handshake():
             f.write(active_hash)
         print(f"[BOOT] Initialized active version handshake signature: {active_hash}")
     except Exception as e:
-        print(f"[BOOT] Warning: Could not write active version handshake signature: {e}")
+        print(f"[BOOT] Warning: Git handshake or preflight check failed: {e}")
 
 def purge_legacy_daemons():
     """Phase 1: The Purge (Wall 1 Process Dominance) - Purging legacy trading daemons."""
