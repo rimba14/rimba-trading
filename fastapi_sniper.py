@@ -45,6 +45,9 @@ from sentinel_config import (
 
 GO_CLI_BINARY = r"C:\Sentinel_Project\go_engine\mt5-pp-cli.exe"
 
+# v31.20: Optimization - Set-based membership for macro impact gating
+HIGH_IMPACT_EVENTS = {"HIGH", "TIB-1", "TIER-1"}
+
 class CachedAccountInfo:
     def __init__(self, data):
         self.balance = data.get('balance', 0.0)
@@ -850,7 +853,7 @@ def is_in_metals_macro_blackout(symbol: str) -> bool:
                     ev_time = ev.get("time", 0)
                     impact = ev.get("impact", "").upper()
                     currency = ev.get("currency", "").upper()
-                    if currency == "USD" and impact in ["HIGH", "TIB-1", "TIER-1"]:
+                    if currency == "USD" and impact in HIGH_IMPACT_EVENTS:
                         if abs(now_ts - ev_time) <= 15 * 60: # +/- 15 mins
                             return True
     except Exception:
