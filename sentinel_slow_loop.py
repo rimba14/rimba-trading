@@ -893,21 +893,16 @@ def _post_to_sniper(payload: Dict[str, Any], url: str):
     response.raise_for_status()
     return response
 
-def push_to_orchestrator(payload: Dict[str, Any]):
-    """Direct ultra-low-latency execution bridge (Phase 5)."""
-    endpoint_url = os.getenv("EXECUTION_ENDPOINT_URL")
-    if endpoint_url:
-        endpoint_url = endpoint_url.strip("'").strip('"').rstrip('/')
-    if not endpoint_url:
-        logging.error("[COGNITION_ROUTE] EXECUTION_ENDPOINT_URL not found in .env. Falling back to local queue.")
-        fname = SIGNAL_DIR / f"sig_{payload['symbol']}_{int(time.time())}.json"
-        with open(fname, "w") as fh:
-            json.dump(payload, fh, indent=2)
-        return
+def _handle_local_fallback(payload: Dict[str, Any]):
+    """Handles the case where EXECUTION_ENDPOINT_URL is not set."""
+    logging.error("[COGNITION_ROUTE] EXECUTION_ENDPOINT_URL not found in .env. Falling back to local queue.")
+    fname = SIGNAL_DIR / f"sig_{payload['symbol']}_{int(time.time())}.json"
+    with open(fname, "w") as fh:
+        json.dump(payload, fh, indent=2)
 
-
+def _run_pre_execution_gate_check(payload: Dict[str, Any]) -> bool:
+    """Encapsulates Phase 4 pre-execution gate logic. Returns True if approved."""
     try:
-        # --- PHASE 4 PRE-EXECUTION GATE ---
         import MetaTrader5 as mt5
         symbol = payload.get('symbol', '')
         direction = payload.get('direction', '')
@@ -928,18 +923,16 @@ def push_to_orchestrator(payload: Dict[str, Any]):
         sl_distance = abs(entry_price - sl_price) if sl_price > 0 else 0.0
         tp_distance = abs(tp_price - entry_price) if tp_price > 0 else 0.0
         
-        # Approximate Risk and Heat for Gate check (as these aren't directly in payload)
-        # Using placeholder 0.0 if not available, or calculating based on Kelly sizing later.
-        kelly_lots = payload.get('size_multiplier', 1.0) * 0.01  # baseline approx
+        # Approximate Risk and Heat for Gate check
+        kelly_lots = payload.get('size_multiplier', 1.0) * 0.01
         
-        # We need an asset class. Simplistic fallback:
         asset_class = "CRYPTO" if symbol.endswith("USD") and len(symbol) > 6 else "FOREX"
         if symbol in ["NAS100", "US30", "SP500", "US2000", "HK50", "GER40"]:
             asset_class = "INDEX"
             
-        risk_usd = current_equity * 0.01  # Placeholder approximation for the gate
-        current_portfolio_heat = current_equity * 0.05 # Placeholder approximation for the gate
-        amnesia_lock_registry = {} # Placeholder
+        risk_usd = current_equity * 0.01
+        current_portfolio_heat = current_equity * 0.05
+        amnesia_lock_registry = {}
 
         verdict = run_all_gates(
             symbol=symbol, direction=direction, asset_class=asset_class,
@@ -953,14 +946,18 @@ def push_to_orchestrator(payload: Dict[str, Any]):
 
         if not verdict.approved:
             logging.error(f"[GATE_LAYER] SIGNAL BLOCKED: {verdict.summary()}")
-            # drop_to_shap_diagnostics: JSON dump
             diag_file = SIGNAL_DIR / f"blocked_gate_{symbol}_{int(time.time())}.json"
             with open(diag_file, "w") as fh:
                 json.dump({"verdict": verdict.summary(), "payload": payload}, fh, indent=2)
-            return   # DO NOT dispatch to Machine B
-        # ----------------------------------
+            return False
+        return True
+    except Exception as e:
+        logging.error(f"[GATE_LAYER] [CRITICAL_FAIL] Error in pre-execution gate logic: {e}")
+        return False
 
-        # --- HITL EXECUTION GATE INTERCEPT ---
+def _stage_for_hitl_approval(payload: Dict[str, Any]):
+    """Encapsulates HITL execution gate intercept logic."""
+    try:
         logging.info(f"[COGNITION_ROUTE] Intercepting signal for {payload['symbol']} (HITL Enforcement Active).")
         
         pending_path = Path("C:/Sentinel_Project/pending_approvals.json")
@@ -1038,6 +1035,19 @@ def push_to_orchestrator(payload: Dict[str, Any]):
         print("="*80 + "\n")
     except Exception as e:
         logging.error(f"[COGNITION_ROUTE] [FAIL] Error handling HITL staging logic: {e}")
+
+def push_to_orchestrator(payload: Dict[str, Any]):
+    """Direct ultra-low-latency execution bridge (Phase 5)."""
+    endpoint_url = os.getenv("EXECUTION_ENDPOINT_URL")
+    if endpoint_url:
+        endpoint_url = endpoint_url.strip("'").strip('"').rstrip('/')
+
+    if not endpoint_url:
+        _handle_local_fallback(payload)
+        return
+
+    if _run_pre_execution_gate_check(payload):
+        _stage_for_hitl_approval(payload)
 
 # -- Main Oracle Update --------------------------------------------------------
 def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
