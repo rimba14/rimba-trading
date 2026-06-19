@@ -2,7 +2,6 @@ import os
 import sys
 import time
 import subprocess
-import psutil
 import MetaTrader5 as mt5
 from constants import SENTINEL_VERSION
 
@@ -20,24 +19,14 @@ def initialize_git_handshake():
         print(f"[BOOT] Warning: Could not write active version handshake signature: {e}")
 
 def purge_legacy_daemons():
-    """Phase 1: The Purge (Wall 1 Process Dominance) - Purging legacy trading daemons."""
-    print("\n[PHASE 1] Purging legacy trading daemons...")
-    current_pid = os.getpid()
-    purged_count = 0
-    for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+    """Phase 1: Terminates any orphaned Sentinel python processes (SRE Protocol)."""
+    print("\n[PHASE 1] Purging Legacy Daemons (SRE Protocol)...")
+    daemons = ["sentinel_slow_loop", "chat_gemma", "hermes_orchestrator", "profit_manager", "fastapi_sniper", "risk_agent"]
+    for daemon in daemons:
         try:
-            if proc.pid == current_pid:
-                continue
-            cmd = proc.info.get('cmdline') or []
-            cmd_str = " ".join(cmd)
-            # Find and SIGKILL fastapi_sniper, profit_manager, sentinel_slow_loop, risk_agent
-            if any(daemon in cmd_str for daemon in ['sentinel_slow_loop', 'fastapi_sniper', 'profit_manager', 'risk_agent']):
-                print(f"[PURGE] Forcefully terminating legacy process {proc.pid}: {proc.name()} ({cmd_str})")
-                proc.kill()
-                purged_count += 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-    print(f"[PHASE 1] Purged {purged_count} legacy process instances.")
+            subprocess.run(["wmic", "process", "where", f"commandline like '%{daemon}%'", "delete"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            print(f"[PURGE] Warning: Skipping legacy purge for {daemon} (Error: {e})")
 
 def run_self_certification():
     """Phase 2: Integrity Self-Certification Check."""
