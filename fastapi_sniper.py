@@ -1683,41 +1683,257 @@ def get_timesfm_sl_distance(symbol, direction, entry_price, current_atr):
         logger.warning(f"[{symbol}] Coherence Protection Engaged: Fallback ATR SL active: distance={dist:.5f}")
         return dist, False
 
-async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_features=None):
-    pass
-    
-    if alpha_features is None:
-        alpha_features = {'P': conviction, 'vpin': vpin}
-    assert len(alpha_features) > 0, "alpha_features must be populated"
-    
-    # Extract timeframe from alpha_features, default to 'H4'
+def _get_trade_metadata(symbol, direction, conviction, alpha_features):
+    """Extracts timeframe, strategy prefix, and deal comment."""
     entry_tf = "H4"
     if alpha_features and isinstance(alpha_features, dict):
         entry_tf = alpha_features.get("timeframe", alpha_features.get("tf", "H4"))
-    
+
     strategy_type = alpha_features.get("strategy_type", "MOMENTUM") if alpha_features else "MOMENTUM"
     strategy_code = "MR" if strategy_type == "MEAN_REVERSION" else "MO"
-    from sentinel.version_manifest import SENTINEL_VERSION
+    try:
+        from sentinel.version_manifest import SENTINEL_VERSION
+    except ImportError:
+        SENTINEL_VERSION = "UNKNOWN"
     prefix = f"SENTINEL_{SENTINEL_VERSION}_{strategy_code}"
     deal_comment = f"{prefix}_TF{entry_tf}_P{conviction:.2f}"[:31]
+    return entry_tf, prefix, deal_comment
+
+def _calculate_initial_sl_tp(symbol, direction, price, conviction, info):
+    """Calculates initial SL/TP prices and distances using CADES logic."""
+    structural_atr = calculate_structural_atr_d1(symbol, period=14)
+    multiplier = get_structural_multiplier(symbol)
+    digits = info.digits if info else 5
+
+    dynamic_sl_distance = structural_atr * multiplier
+    daily_atr_floor = structural_atr * 1.0
+    percentage_floor = price * 0.002
+    broker_minimum_sl = info.trade_stops_level * info.point if info else 0.0001
+
+    final_sl_dist = max(dynamic_sl_distance, daily_atr_floor, percentage_floor, broker_minimum_sl)
+    logger.info(f"[{symbol}] INSTITUTIONAL HARD ANCHOR v30.98: D1_ATR={structural_atr:.5f} | Multiplier={multiplier}x | FinalSL={final_sl_dist:.5f}")
+
+    sl_price = round(price - final_sl_dist if direction == "BUY" else price + final_sl_dist, digits)
+
+    conv_val = conviction if conviction is not None and conviction > 0 else 0.80
+    p_entry = conv_val if direction == "BUY" else (1.0 - conv_val)
+    if p_entry < 0.5:
+        p_entry = abs(conv_val - 0.5) + 0.5
+    p_entry = max(p_entry, 0.60)
+
+    normalized_p = (p_entry - 0.60) / 0.40
+    tp_multiplier = 2.0 + 2.0 * math.log10(1 + 9 * normalized_p)
+    tp_dist = structural_atr * tp_multiplier
+
+    SYMMETRIC_TP_RATIO = 1.5
+    symmetric_tp_floor = final_sl_dist * SYMMETRIC_TP_RATIO
+    if tp_dist < symmetric_tp_floor:
+        logger.info(f"[{symbol}] [WALL8_SYMMETRIC_TP] Override engaged: TP locked to {SYMMETRIC_TP_RATIO}x SL.")
+        tp_dist = symmetric_tp_floor
+
+    tp_price = round(price + tp_dist if direction == "BUY" else price - tp_dist, digits)
+    logger.info(f"[{symbol}] CADES TP Scaled: P={p_entry:.4f} -> TP Dist={tp_dist/structural_atr:.2f}x ATR")
+
+    return sl_price, tp_price, final_sl_dist, tp_dist, structural_atr
+
+async def _recalculate_lot_size(symbol, lot, final_sl_dist, info):
+    """Adjusts lot size based on SL distance and account balance."""
+    acc = await get_cached_account_info_async()
+    sl_dist_points = final_sl_dist / (info.point + 1e-12)
+    point_val = info.trade_tick_value / (info.trade_tick_size / info.point)
+    max_dollar_risk = acc.balance * 0.02
+    atr_raw_vol = max_dollar_risk / (sl_dist_points * point_val + 1e-12)
+    atr_adjusted_lot = math.floor(atr_raw_vol / info.volume_step) * info.volume_step
+    new_lot = min(lot, atr_adjusted_lot)
+    if new_lot <= 0.0:
+        new_lot = info.volume_min
+        logger.warning(f"[{symbol}] Post-Floor Lot Sizing Warning: Recalculated lot <= 0, defaulting to min {new_lot}")
+    return new_lot
+
+async def _apply_post_execution_modifications(ticket, symbol, direction, conviction, vpin, alpha_features=None):
+    """Shared logic for ECN-Safe SL/TP updates after a fill."""
+    verify_execution_signature(ticket)
+
+    # v27.0: Post-Execution Verification
+    deals = mt5.history_deals_get(ticket=ticket)
+    if deals:
+        deal = deals[0]
+        deal_comment = deal.comment or ""
+        if AGENT_SIGNATURE not in deal_comment:
+            logger.warning(f"[POST-EXEC VERIFY] Deal #{ticket} comment mismatch: expected '{AGENT_SIGNATURE}', got '{deal_comment}'.")
+        else:
+            logger.info(f"[POST-EXEC VERIFY] Deal #{ticket} comment verified: '{deal_comment}'")
+
+    positions = mt5.positions_get(ticket=ticket)
+    if not positions:
+        return
+
+    pos = positions[0]
+    if AGENT_SIGNATURE not in (pos.comment or ""):
+        logger.warning(f"[POST-EXEC VERIFY] Ticket #{ticket} comment mismatch: expected '{AGENT_SIGNATURE}', got '{pos.comment}'. Possible broker truncation or injection.")
+    else:
+        logger.info(f"[POST-EXEC VERIFY] Ticket #{ticket} comment verified: '{pos.comment}'")
+
+    current_atr = calculate_structural_atr_d1(pos.symbol, 14)
+    if alpha_features is None:
+        alpha_features = {'P': conviction, 'atr': current_atr, 'vpin': vpin}
+    else:
+        alpha_features.update({'atr': current_atr})
+
+    info = mt5.symbol_info(pos.symbol)
+    if not info:
+        return
+
+    raw_atr = float(alpha_features.get('atr', current_atr))
+    price_based_min = pos.price_open * 0.0025
+    broker_min = info.trade_stops_level * info.point
+
+    tick = mt5.symbol_info_tick(pos.symbol)
+    current_spread = abs(tick.ask - tick.bid) if tick else 0.0
+    spread_safety = current_spread * 1.5
+    sre_safety_floor = max(1.5 * raw_atr, spread_safety)
+    true_atr = max(raw_atr, price_based_min, broker_min, sre_safety_floor)
+
+    active_sym_positions = mt5.positions_get(symbol=pos.symbol) or []
+    current_position_size = sum(p.volume for p in active_sym_positions if (p.type == mt5.ORDER_TYPE_BUY if direction == "BUY" else p.type == mt5.ORDER_TYPE_SELL) and p.magic == MAGIC_NUMBER)
+    grid_expansion_scalar = 1.0 + 0.25 * (current_position_size ** 1.2)
+    tp_skew_scalar = max(0.40, 1.0 - 0.10 * current_position_size)
+
+    tfm_dist, _ = get_timesfm_sl_distance(pos.symbol, direction, pos.price_open, true_atr)
+    sl_dist = tfm_dist * grid_expansion_scalar
+
+    try:
+        p_val = float(alpha_features.get('P', conviction))
+    except (ValueError, TypeError):
+        p_val = 0.80
+
+    normalized_p_val = (max(p_val, 0.60) - 0.60) / 0.40
+    tp_multiplier = 2.0 + 2.0 * math.log10(1 + 9 * normalized_p_val)
+    tp_dist = tp_multiplier * true_atr * tp_skew_scalar
+
+    active_regime = alpha_features.get('regime')
+    if not active_regime:
+        try:
+            from arcticdb import Arctic
+            store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
+            row = store["oracle_cache"].read(f"{pos.symbol}_meta").data.iloc[-1]
+            active_regime = str(row["wasserstein_state"]).upper()
+        except Exception:
+            active_regime = "TRENDING"
+    else:
+        active_regime = str(active_regime).upper()
+
+    if active_regime == "RANGE":
+        tp_dist = max(tp_dist * 0.45, true_atr * 0.8)
+    elif active_regime == "HIGH_VOLATILITY":
+        tp_dist = tp_dist * 1.2
+
+    is_buy = (pos.type == mt5.ORDER_TYPE_BUY)
+    if is_buy:
+        target_sl = pos.price_open - sl_dist
+        target_tp = pos.price_open + tp_dist
+    else:
+        target_sl = pos.price_open + sl_dist
+        target_tp = pos.price_open - tp_dist
+
+    try:
+        from tp_placement_engine import TPPlacementEngine
+        from profit_manager_v28_34 import OracleCache
+        _temp_oracle = OracleCache(ttl=300)
+        _temp_tp_engine = TPPlacementEngine(_temp_oracle)
+        gate_res = _temp_tp_engine.validate_tp_placement(
+            symbol=pos.symbol, entry=pos.price_open, sl=target_sl, proposed_tp=target_tp, direction=1 if is_buy else -1
+        )
+        if gate_res.adjusted:
+            logger.warning(f"[TP_GATE_ADJUST] #{ticket} {pos.symbol} TP moved from {target_tp:.5f} to {gate_res.final_tp:.5f}")
+            target_tp = gate_res.final_tp
+    except Exception as e:
+        logger.error(f"[TP_GATE_ERROR] Failed to run ZETA TP Gate on #{ticket}: {e}")
+
+    tick = mt5.symbol_info_tick(pos.symbol)
+    curr_price = tick.bid if is_buy else tick.ask
+    new_sl = enforce_stoplevel_and_normalize(pos.symbol, curr_price, target_sl, is_sl=True, is_buy=is_buy)
+    new_tp = enforce_stoplevel_and_normalize(pos.symbol, curr_price, target_tp, is_sl=False, is_buy=is_buy)
+    await atomic_sl_tp_modification(pos, new_sl, new_tp)
+
+async def _execute_ac_slices(symbol, direction, lot, price, sl_price, tp_price, conviction, vpin, info, alpha_features):
+    """Handles Almgren-Chriss trajectory slicing and child order execution."""
+    atr_proxy = (info.trade_contract_size * info.point * 100) if info else 0.0001
+    trajectory = calculate_ac_trajectory(total_size=lot, risk_aversion=0.1, volatility=atr_proxy, n_slices=5)
+
+    valid_slices = []
+    vol_step = info.volume_step if info else 0.01
+    for child_lot in trajectory:
+        r_lot = round(child_lot / vol_step) * vol_step
+        if r_lot >= vol_step:
+            valid_slices.append(r_lot)
+        elif valid_slices:
+            valid_slices[-1] += r_lot
+            valid_slices[-1] = round(valid_slices[-1] / vol_step) * vol_step
+
+    logger.info(f"[AC_EXECUTION] {symbol} LARGE ORDER {lot} lots -> slicing into {len(valid_slices)} child orders")
+
+    order_type = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
+    success = True
+    for i, child_lot_rounded in enumerate(valid_slices):
+        child_request = {
+            "action":       mt5.TRADE_ACTION_DEAL,
+            "symbol":       symbol,
+            "volume":       float(child_lot_rounded),
+            "type":         order_type,
+            "price":        price,
+            "sl":           sl_price,
+            "tp":           tp_price,
+            "magic":        MAGIC_NUMBER,
+            "comment":      f"SENTINEL_AC_{i+1}of{len(valid_slices)}_P{conviction:.2f}"[:29],
+            "type_time":    mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+        if child_request.get("sl", 0.0) <= 0.0 or child_request.get("tp", 0.0) <= 0.0:
+            logger.critical(f"[{symbol}] FATAL: Naked execution detected. Vetoing child order.")
+            return False
+
+        res = mt5.order_send(child_request)
+        if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+            logger.error(f"[AC] Child order {i+1} FAILED: {res.comment if res else 'API None'}")
+            success = False
+        else:
+            ticket = getattr(res, 'order', getattr(res, 'deal', 0))
+            logger.info(f"[AC] Child order {i+1}/{len(valid_slices)} filled ticket #{ticket}.")
+            await _apply_post_execution_modifications(ticket, symbol, direction, conviction, vpin, alpha_features)
+        await asyncio.sleep(0.05)
+    return success
+
+def _get_hawkes_intensity(symbol):
+    """Fetch Hawkes Intensity from ArcticDB cache."""
+    try:
+        from arcticdb import Arctic
+        store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
+        row = store["oracle_cache"].read(f"{symbol}_meta").data.iloc[-1]
+        return float(row.get("hawkes_intensity", 0.0))
+    except Exception:
+        return 0.0
+
+async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_features=None):
+    if alpha_features is None:
+        alpha_features = {'P': conviction, 'vpin': vpin}
+    assert len(alpha_features) > 0, "alpha_features must be populated"
+
+    entry_tf, prefix, deal_comment = _get_trade_metadata(symbol, direction, conviction, alpha_features)
     
     pending_added = False
     try:
-        # Extract model scores from alpha_features for the checklist
-        xgb_p = alpha_features.get("xgb_p", 0.5) if alpha_features else 0.5
-        ddqn_p = alpha_features.get("ddqn_p", 0.5) if alpha_features else 0.5
-        hmm_state = alpha_features.get("regime", "RANGE") if alpha_features else "RANGE"
+        xgb_p = alpha_features.get("xgb_p", 0.5)
+        ddqn_p = alpha_features.get("ddqn_p", 0.5)
+        hmm_state = alpha_features.get("regime", "RANGE")
         
-        passed = True
-        reason = "Skipped"
         logger.info(f"DEBUG MT5_TRADE alpha_features override_lot: {alpha_features.get('override_lot', 0.0)}")
-        # MANDATORY SRE CHECK: Manual lot overrides no longer bypass risk gates.
         passed, reason = await run_composite_preflight_checklist(
             symbol, direction, lot, conviction, vpin, hmm_state, xgb_p, ddqn_p, alpha_features
         )
 
         if not passed:
-            is_fuzzing = alpha_features.get("is_fuzzing", False) if alpha_features else False
+            is_fuzzing = alpha_features.get("is_fuzzing", False)
             if is_fuzzing:
                 logger.info(f"[{symbol}] [SRE_FUZZ_TEST_PASSED] Fuzzing signal rejected as expected. Reason: {reason}")
             else:
@@ -1733,255 +1949,33 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
             logger.error(f"[{symbol}] Failed to get tick for execution.")
             return False
         
-        # v23.1 Micro-Price Audit Trail
         bid_vol = getattr(tick, 'bid_volume', 0.0)
         ask_vol = getattr(tick, 'ask_volume', 0.0)
         micro_price = calculate_micro_price(tick.bid, tick.ask, bid_vol, ask_vol)
-        logger.info(f"[{symbol}] Execution Baseline: Micro-Price={micro_price:.5f} | Mid-Price={(tick.bid+tick.ask)/2:.5f}")
+        logger.info(f"[{symbol}] Execution Baseline: Micro-Price={micro_price:.5f}")
 
-        order_type = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
         info = mt5.symbol_info(symbol)
         digits = info.digits if info else 5
         price = round(tick.ask if direction == "BUY" else tick.bid, digits)
 
-        # Directive 1: CADES Conviction-Scaled TP & Structural SL (v23.14 Architecture)
-        # Fix: Unify ATR logic across Sizing, SL, and TP strictly to D1 Structural ATR.
-        structural_atr = calculate_structural_atr_d1(symbol, period=14)
-        
-        # 1. Server-Side Hard Anchor (Institutional Risk Topology)
-        # v30.98: Use asset-class multiplier from get_structural_multiplier (6.0 for forex)
-        multiplier = get_structural_multiplier(symbol)
-            
-        dynamic_sl_distance = structural_atr * multiplier
-        daily_atr_floor = structural_atr * 1.0 # Absolute minimum breathing room for swing trades
-        percentage_floor = price * 0.002 # 0.2% asset price floor
-        broker_minimum_sl = info.trade_stops_level * info.point if info else 0.0001
-        
-        # The stop distance MUST be the maximum of these three values
-        final_sl_dist = max(dynamic_sl_distance, daily_atr_floor, percentage_floor, broker_minimum_sl)
-        
-        logger.info(f"[{symbol}] INSTITUTIONAL HARD ANCHOR v30.98: D1_ATR={structural_atr:.5f} | Multiplier={multiplier}x | FinalSL={final_sl_dist:.5f}")
-        
-        sl_price = price - final_sl_dist if direction == "BUY" else price + final_sl_dist
-        sl_price = round(sl_price, digits)
+        sl_price, tp_price, final_sl_dist, _, _ = _calculate_initial_sl_tp(symbol, direction, price, conviction, info)
+        lot = await _recalculate_lot_size(symbol, lot, final_sl_dist, info)
 
-        # Directive 1: Ensure Conviction score (P) is correctly extracted. Default to 0.80 if missing.
-        conv_val = conviction if conviction is not None and conviction > 0 else 0.80
-        # If conviction is already absolute directional confidence, use directly, otherwise normalize
-        p_entry = conv_val if direction == "BUY" else (1.0 - conv_val)
-        if p_entry < 0.5:
-            p_entry = abs(conv_val - 0.5) + 0.5
-        p_entry = max(p_entry, 0.60)
-        
-        # Directive 1: Implement Logarithmic TP Squashing (SRE Optimization)
-        # Linear: tp_dist = structural_atr * (2.0 + 4.0 * ((p_entry - 0.60) / 0.40))
-        normalized_p = (p_entry - 0.60) / 0.40
-        tp_multiplier = 2.0 + 2.0 * math.log10(1 + 9 * normalized_p)
-        tp_dist = structural_atr * tp_multiplier
-        
-        # --- NEW LOGIC: Recalculate Lot Size based on Final SL & Enforce TP Floor ---
-        # Sizing Recalculation
-        acc = await get_cached_account_info_async()
-        sl_dist_points = final_sl_dist / (info.point + 1e-12)
-        point_val = info.trade_tick_value / (info.trade_tick_size / info.point)
-        max_dollar_risk = acc.balance * 0.02
-        atr_raw_vol = max_dollar_risk / (sl_dist_points * point_val + 1e-12)
-        atr_adjusted_lot = math.floor(atr_raw_vol / info.volume_step) * info.volume_step
-        lot = min(lot, atr_adjusted_lot)
-        if lot <= 0.0:
-            lot = info.volume_min
-            logger.warning(f"[{symbol}] Post-Floor Lot Sizing Warning: Recalculated lot <= 0, defaulting to min {lot}")
-
-        # TP Floor Logic
-        SYMMETRIC_TP_RATIO = 1.5
-        symmetric_tp_floor = final_sl_dist * SYMMETRIC_TP_RATIO
-        if tp_dist < symmetric_tp_floor:
-            logger.info(f"[{symbol}] [WALL8_SYMMETRIC_TP] Override engaged: TP locked to {SYMMETRIC_TP_RATIO}x SL.")
-            tp_dist = symmetric_tp_floor
-        # --------------------------------------------------------------------------
-
-        # Directional Math: BUY = entry + tp_dist, SELL = entry - tp_dist
-        tp_price = price + tp_dist if direction == "BUY" else price - tp_dist
-        tp_price = round(tp_price, digits)
-        
-        logger.info(f"[{symbol}] CADES TP Scaled: P={p_entry:.4f} -> TP Dist={tp_dist/structural_atr:.2f}x ATR")
-
-        # â”€â”€ v23.0: Almgren-Chriss Trajectory Gate â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if lot >= AC_LARGE_ORDER_THRESHOLD:
-            atr_proxy = (info.trade_contract_size * info.point * 100) if info else 0.0001
-            trajectory = calculate_ac_trajectory(
-                total_size=lot,
-                risk_aversion=0.1,
-                volatility=atr_proxy,
-                n_slices=5,
-            )
-            # Apply strict broker volume step floor to prevent 10014 Invalid Volume rejections
-            valid_slices = []
-            vol_step = info.volume_step if info else 0.01
-            for child_lot in trajectory:
-                r_lot = round(child_lot / vol_step) * vol_step
-                if r_lot >= vol_step:
-                    valid_slices.append(r_lot)
-                elif valid_slices:
-                    valid_slices[-1] += r_lot
-                    valid_slices[-1] = round(valid_slices[-1] / vol_step) * vol_step
-            
-            logger.info(
-                f"[AC_EXECUTION] {symbol} LARGE ORDER {lot} lots -> slicing into "
-                f"{len(valid_slices)} valid child orders: {valid_slices}"
-            )
-            success = True
-            for i, child_lot_rounded in enumerate(valid_slices):
-                child_request = {
-                    "action":       mt5.TRADE_ACTION_DEAL,
-                    "symbol":       symbol,
-                    "volume":       float(child_lot_rounded),
-                    "type":         order_type,
-                    "price":        price,
-                    "sl":           sl_price,
-                    "tp":           tp_price,
-                    "magic":        MAGIC_NUMBER,
-                    "comment":      f"SENTINEL_AC_{i+1}of{len(valid_slices)}_P{conviction:.2f}"[:29],
-                    "type_time":    mt5.ORDER_TIME_GTC,
-                    "type_filling": mt5.ORDER_FILLING_IOC,
-                }
-                if child_request.get("sl", 0.0) <= 0.0 or child_request.get("tp", 0.0) <= 0.0:
-                    logger.critical(f"[{symbol}] FATAL: Naked execution detected (SL={child_request.get('sl')} TP={child_request.get('tp')}). Vetoing child order.")
-                    return False
-                res = mt5.order_send(child_request)
-                if res is None:
-                    logger.error(f"[AC] Child order {i+1} FAILED (API None)")
-                    success = False
-                else:
-                    logger.info(f"[{symbol}] [AC_{i+1}] Broker Response: Retcode={res.retcode} | Comment={res.comment}")
-                    if res.retcode == mt5.TRADE_RETCODE_DONE:
-                        ticket = getattr(res, 'order', getattr(res, 'deal', 0))
-                        logger.info(f"[AC] Child order {i+1}/{len(valid_slices)} filled ticket #{ticket}. Attaching SL/TP via ECN-Safe modification...")
-                        verify_execution_signature(ticket)
-                        positions = mt5.positions_get(ticket=ticket)
-                        if positions:
-                            pos = positions[0]
-                            alpha_features = {'P': conviction, 'atr': current_atr, 'vpin': vpin}
-                            info = mt5.symbol_info(pos.symbol)
-                            if info:
-                                # Directive 1: Implement the Dynamic ATR Floor (v25.0)
-                                raw_atr = current_atr
-                                # Fallback to 0.25% of the open price if raw_atr is dangerously small
-                                price_based_min = pos.price_open * 0.0025 
-                                # Check against the broker's legally required minimum stop level
-                                broker_min = info.trade_stops_level * info.point
-                                
-                                # Directive 2: SRE Hardened Safety Floor (v26.1)
-                                # Even if broker_min is 0, we enforce a minimum of 1.5x ATR
-                                # NEW: Spread-Aware Floor - ensure SL/TP is at least 1.0x Spread + 1.2x ATR
-                                tick = mt5.symbol_info_tick(pos.symbol)
-                                current_spread = abs(tick.ask - tick.bid) if tick else 0.0
-                                spread_safety = current_spread * 1.5 
-                                
-                                sre_safety_floor = max(1.5 * raw_atr, spread_safety)
-                                
-                                # The True ATR is the largest of these
-                                true_atr = max(raw_atr, price_based_min, broker_min, sre_safety_floor)
-                                
-                                # v24.0 Directive 1: Avellaneda-Stoikov Inventory Skewing
-                                active_sym_positions = mt5.positions_get(symbol=pos.symbol) or []
-                                current_position_size = sum(p.volume for p in active_sym_positions if (p.type == mt5.ORDER_TYPE_BUY if direction == "BUY" else p.type == mt5.ORDER_TYPE_SELL) and p.magic == MAGIC_NUMBER)
-                                
-                                grid_expansion_scalar = 1.0 + 0.25 * (current_position_size ** 1.2)
-                                tp_skew_scalar = max(0.40, 1.0 - 0.10 * current_position_size)
+            return await _execute_ac_slices(symbol, direction, lot, price, sl_price, tp_price, conviction, vpin, info, alpha_features)
 
-                                # Directive 3: TimesFM Coherence Protection
-                                tfm_dist, tfm_valid = get_timesfm_sl_distance(pos.symbol, direction, pos.price_open, true_atr)
-                                sl_dist = tfm_dist * grid_expansion_scalar
-                                # Secure TP Calculation
-                                try:
-                                    p_val = float(alpha_features.get('P', conviction))
-                                except (ValueError, TypeError):
-                                    p_val = 0.80
+        hawkes_intensity = _get_hawkes_intensity(symbol)
+        order_type = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
 
-                                # Directive 1: Implement Logarithmic TP Squashing (SRE Optimization)
-                                normalized_p_val = (max(p_val, 0.60) - 0.60) / 0.40
-                                tp_multiplier = 2.0 + 2.0 * math.log10(1 + 9 * normalized_p_val)
-                                tp_dist = tp_multiplier * true_atr * tp_skew_scalar # Tighten TP bounds incrementally
-                                
-                                # Assume active_regime is passed in the alpha_features payload
-                                active_regime = alpha_features.get('regime')
-                                if not active_regime:
-                                    try:
-                                        from arcticdb import Arctic
-                                        store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-                                        row = store["oracle_cache"].read(f"{pos.symbol}_meta").data.iloc[-1]
-                                        active_regime = str(row["wasserstein_state"]).upper()
-                                    except Exception:
-                                        active_regime = "TRENDING"
-                                else:
-                                    active_regime = str(active_regime).upper()
-
-                                if active_regime == "RANGE":
-                                    # v27.0: 1.5x floor to ensure TP clears the spread in mean-reverting chop.
-                                    tp_dist = max(tp_dist * 0.45, true_atr * 0.8)
-                                elif active_regime == "HIGH_VOLATILITY":
-                                    # Widen slightly to avoid noise
-                                    tp_dist = tp_dist * 1.2
-
-                                # 2. Directional Math (CRITICAL)
-                                if pos.type == mt5.ORDER_TYPE_BUY:
-                                    new_sl = pos.price_open - sl_dist
-                                    new_tp = pos.price_open + tp_dist
-                                elif pos.type == mt5.ORDER_TYPE_SELL:
-                                    new_sl = pos.price_open + sl_dist
-                                    new_tp = pos.price_open - tp_dist
-                                else:
-                                    new_sl = sl_price
-                                    new_tp = tp_price
-                                
-                                # 3. Universal Tick Size Normalization
-                                tick_size = info.trade_tick_size
-                                if tick_size > 0:
-                                    new_tp = round(new_tp / tick_size) * tick_size
-                                    if new_sl > 0:
-                                        new_sl = round(new_sl / tick_size) * tick_size
-
-                                new_sl = round(new_sl, info.digits) if new_sl > 0 else 0.0
-                                new_tp = round(new_tp, info.digits)
-                                
-                                # OPERATION VISIBLE HORIZON: Reinstating physical stops
-                                await atomic_sl_tp_modification(pos, new_sl, new_tp)
-                    else:
-                        logger.error(f"[AC] Child order {i+1} REJECTED: Retcode={res.retcode} | Comment={res.comment}")
-                        success = False
-                await asyncio.sleep(0.05)
-            return success
-
-        # Directive 3: Passive Maker Routing for High Toxicity
-        # Conditions: P > 0.85 AND H_int > 0.00005
-        # Fetch Hawkes Intensity from ArcticDB cache
-        hawkes_intensity = 0.0
-        try:
-            from arcticdb import Arctic
-            store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-            row = store["oracle_cache"].read(f"{symbol}_meta").data.iloc[-1]
-            hawkes_intensity = float(row.get("hawkes_intensity", 0.0))
-        except Exception:
-            pass
-
-        if conv_val > 0.85 and hawkes_intensity > 0.00005:
-            logger.info(f"[{symbol}] High Toxicity detected (H_int={hawkes_intensity:.6f}). Switching to PASSIVE MAKER routing at Micro-Price.")
+        if conviction > 0.85 and hawkes_intensity > 0.00005:
+            logger.info(f"[{symbol}] High Toxicity detected. Switching to PASSIVE MAKER routing.")
             order_type = mt5.ORDER_TYPE_BUY_LIMIT if direction == "BUY" else mt5.ORDER_TYPE_SELL_LIMIT
-            
-            # Directive 1: Entry Price Normalization
             tick_size = info.trade_tick_size
-            if tick_size > 0:
-                price = round(micro_price / tick_size) * tick_size
-            else:
-                price = round(micro_price, digits)
+            price = round(micro_price / tick_size) * tick_size if tick_size > 0 else round(micro_price, digits)
             price = round(price, digits)
-            
-            time_type = mt5.ORDER_TIME_SPECIFIED
-            expiration = int(time.time() + 5)
+            time_type, expiration = mt5.ORDER_TIME_SPECIFIED, int(time.time() + 5)
         else:
-            time_type = mt5.ORDER_TIME_GTC
-            expiration = 0
+            time_type, expiration = mt5.ORDER_TIME_GTC, 0
 
         request = {
             "action":       mt5.TRADE_ACTION_DEAL,
@@ -1997,172 +1991,36 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
             "expiration":   expiration,
             "type_filling": mt5.ORDER_FILLING_IOC,
         }
+
         if request.get("sl", 0.0) <= 0.0 or request.get("tp", 0.0) <= 0.0:
-            logger.critical(f"[{symbol}] FATAL: Naked execution detected (SL={request.get('sl')} TP={request.get('tp')}). Vetoing order.")
+            logger.critical(f"[{symbol}] FATAL: Naked execution detected. Vetoing order.")
             return False
+
         res = mt5.order_send(request)
         
-        # Directive 2: The Limit-to-Market Fallback
         if res and res.retcode in [mt5.TRADE_RETCODE_INVALID_PRICE, mt5.TRADE_RETCODE_INVALID_STOPS] and \
            order_type in [mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_SELL_LIMIT]:
-            
-            logger.warning(f"[{symbol}] [MAKER REJECTED] Retcode {res.retcode}. Price drifted or invalid. Falling back to Market Taker execution to secure alpha.")
-            
-            # Downgrade to Market Order
+            logger.warning(f"[{symbol}] [MAKER REJECTED] Retcode {res.retcode}. Falling back to Market Taker.")
             order_type = mt5.ORDER_TYPE_BUY if direction == "BUY" else mt5.ORDER_TYPE_SELL
             tick = mt5.symbol_info_tick(symbol)
-            price = tick.ask if direction == "BUY" else tick.bid
-            price = round(price, digits)
-            
-            request["type"] = order_type
-            request["price"] = price
-            request["type_time"] = mt5.ORDER_TIME_GTC
-            request["expiration"] = 0
-            request["comment"] = f"{prefix}_TF{entry_tf}_P{conviction:.2f}"[:31]
-            
+            price = round(tick.ask if direction == "BUY" else tick.bid, digits)
+            request.update({"type": order_type, "price": price, "type_time": mt5.ORDER_TIME_GTC, "expiration": 0, "comment": deal_comment})
             if request.get("sl", 0.0) <= 0.0 or request.get("tp", 0.0) <= 0.0:
-                logger.critical(f"[{symbol}] FATAL: Naked execution detected on fallback (SL={request.get('sl')} TP={request.get('tp')}). Vetoing order.")
                 return False
             res = mt5.order_send(request)
 
         if res is None:
-            err = mt5.last_error()
-            logger.critical(f"[FAIL] [CRITICAL_API_ERROR] {symbol} {direction} | mt5.order_send returned None. Last error: {err}")
+            logger.critical(f"[FAIL] [CRITICAL_API_ERROR] {symbol} {direction} | mt5.order_send returned None.")
             return False
 
         logger.info(f"[{symbol}] Broker Response: Retcode={res.retcode} | Comment={res.comment}")
         if res.retcode == mt5.TRADE_RETCODE_DONE:
             ticket = getattr(res, 'order', getattr(res, 'deal', 0))
-            logger.info(f"[OK] [EXECUTED] {symbol} {direction} {lot} lots at {price} filled ticket #{ticket}. Attaching SL/TP via ECN-Safe modification...")
-            verify_execution_signature(ticket)
-
-            # v27.0: Post-Execution Verification â€” confirm broker comment matches AGENT_SIGNATURE
-            deals = mt5.history_deals_get(ticket=ticket)
-            if deals:
-                deal = deals[0]
-                deal_comment = deal.comment or ""
-                if AGENT_SIGNATURE not in deal_comment:
-                    logger.warning(f"[POST-EXEC VERIFY] Deal #{ticket} comment mismatch: expected '{AGENT_SIGNATURE}', got '{deal_comment}'.")
-                else:
-                    logger.info(f"[POST-EXEC VERIFY] Deal #{ticket} comment verified: '{deal_comment}'")
-                    
-            positions = mt5.positions_get(ticket=ticket)
-            if positions:
-                pos = positions[0]
-                if AGENT_SIGNATURE not in (pos.comment or ""):
-                    logger.warning(f"[POST-EXEC VERIFY] Ticket #{ticket} comment mismatch: expected '{AGENT_SIGNATURE}', got '{pos.comment}'. Possible broker truncation or injection.")
-                else:
-                    logger.info(f"[POST-EXEC VERIFY] Ticket #{ticket} comment verified: '{pos.comment}'")
-                current_atr = calculate_structural_atr_d1(pos.symbol, 14)
-                alpha_features = {'P': conviction, 'atr': current_atr, 'vpin': vpin}
-                info = mt5.symbol_info(pos.symbol)
-                if info:
-                    # Directive 1: Implement the Dynamic ATR Floor
-                    raw_atr = float(alpha_features.get('atr', current_atr))
-                    # Fallback to 0.25% of the open price if raw_atr is dangerously small
-                    price_based_min = pos.price_open * 0.0025 
-                    # Check against the broker's legally required minimum stop level
-                    broker_min = info.trade_stops_level * info.point
-                    
-                    # Directive 2: SRE Hardened Safety Floor (v26.1)
-                    # NEW: Spread-Aware Floor
-                    tick = mt5.symbol_info_tick(pos.symbol)
-                    current_spread = abs(tick.ask - tick.bid) if tick else 0.0
-                    spread_safety = current_spread * 1.5
-                    
-                    sre_safety_floor = max(1.5 * raw_atr, spread_safety)
-                    
-                    # The True ATR is the largest of these
-                    true_atr = max(raw_atr, price_based_min, broker_min, sre_safety_floor)
-                    
-                    # v24.0 Directive 1: Avellaneda-Stoikov Inventory Skewing
-                    active_sym_positions = mt5.positions_get(symbol=pos.symbol) or []
-                    current_position_size = sum(p.volume for p in active_sym_positions if (p.type == mt5.ORDER_TYPE_BUY if direction == "BUY" else p.type == mt5.ORDER_TYPE_SELL) and p.magic == MAGIC_NUMBER)
-                    
-                    grid_expansion_scalar = 1.0 + 0.25 * (current_position_size ** 1.2)
-                    tp_skew_scalar = max(0.40, 1.0 - 0.10 * current_position_size)
-
-                    # Directive 3: TimesFM Coherence Protection
-                    tfm_dist, tfm_valid = get_timesfm_sl_distance(pos.symbol, direction, pos.price_open, true_atr)
-                    sl_dist = tfm_dist * grid_expansion_scalar
-                    # Secure TP Calculation
-                    try:
-                        p_val = float(alpha_features.get('P', conviction))
-                    except (ValueError, TypeError):
-                        p_val = 0.80
-
-                    # Directive 1: Implement Logarithmic TP Squashing (SRE Optimization)
-                    normalized_p_val = (max(p_val, 0.60) - 0.60) / 0.40
-                    tp_multiplier = 2.0 + 2.0 * math.log10(1 + 9 * normalized_p_val)
-                    tp_dist = tp_multiplier * true_atr * tp_skew_scalar # Tighten TP bounds incrementally
-                    
-                    # Assume active_regime is passed in the alpha_features payload
-                    active_regime = alpha_features.get('regime')
-                    if not active_regime:
-                        try:
-                            from arcticdb import Arctic
-                            store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
-                            row = store["oracle_cache"].read(f"{pos.symbol}_meta").data.iloc[-1]
-                            active_regime = str(row["wasserstein_state"]).upper()
-                        except Exception:
-                            active_regime = "TRENDING"
-                    else:
-                        active_regime = str(active_regime).upper()
-
-                    if active_regime == "RANGE":
-                        # v27.0: Updated to mathematically safe calculation
-                        tp_dist = max(tp_dist * 0.45, true_atr * 0.8)
-                    elif active_regime == "HIGH_VOLATILITY":
-                        # Widen slightly to avoid noise
-                        tp_dist = tp_dist * 1.2
-
-                    # 2. Directional Math (CRITICAL)
-                    is_buy = (pos.type == mt5.ORDER_TYPE_BUY)
-                    
-                    if is_buy:
-                        target_sl = pos.price_open - sl_dist
-                        target_tp = pos.price_open + tp_dist
-                    else: # SELL
-                        target_sl = pos.price_open + sl_dist
-                        target_tp = pos.price_open - tp_dist
-                    
-                    # DIRECTIVE ZETA: PRE-FLIGHT TP GATE
-                    try:
-                        from tp_placement_engine import TPPlacementEngine
-                        from profit_manager_v28_34 import OracleCache
-                        _temp_oracle = OracleCache(ttl=300)
-                        _temp_tp_engine = TPPlacementEngine(_temp_oracle)
-                        gate_res = _temp_tp_engine.validate_tp_placement(
-                            symbol=pos.symbol,
-                            entry=pos.price_open,
-                            sl=target_sl,
-                            proposed_tp=target_tp,
-                            direction=1 if is_buy else -1
-                        )
-                        if not gate_res.is_valid:
-                            logger.error(f"[TP_GATE_REJECT] #{ticket} {pos.symbol}: {gate_res.rejection_reason} (MANUAL OVERRIDE: Liquidations Disabled)")
-                            # execute_exit(ticket, pos.symbol, "ZETA_GATE_REJECT")
-                            # return False
-                            gate_res.is_valid = True # Force pass
-                        if gate_res.adjusted:
-                            logger.warning(f"[TP_GATE_ADJUST] #{ticket} {pos.symbol} TP moved from {target_tp:.5f} to {gate_res.final_tp:.5f}")
-                            target_tp = gate_res.final_tp
-                    except Exception as e:
-                        logger.error(f"[TP_GATE_ERROR] Failed to run ZETA TP Gate on #{ticket}: {e}")
-                    
-                    # 3. Universal v25.1 Armor Normalization
-                    tick = mt5.symbol_info_tick(pos.symbol)
-                    curr_price = tick.bid if is_buy else tick.ask # SL checked against opposite side
-                    
-                    new_sl = enforce_stoplevel_and_normalize(pos.symbol, curr_price, target_sl, is_sl=True, is_buy=is_buy)
-                    new_tp = enforce_stoplevel_and_normalize(pos.symbol, curr_price, target_tp, is_sl=False, is_buy=is_buy)
-                    
-                    # OPERATION VISIBLE HORIZON: Reinstating physical stops
-                    await atomic_sl_tp_modification(pos, new_sl, new_tp)
+            logger.info(f"[OK] [EXECUTED] {symbol} {direction} {lot} lots filled ticket #{ticket}.")
+            await _apply_post_execution_modifications(ticket, symbol, direction, conviction, vpin, alpha_features)
             return True
         else:
-            # Directive 1: Strict Retcode Logging (v23.6 Execution Autopsy)
-            logger.critical(f"[FAIL] [BROKER_REJECTION] {symbol} {direction} | Retcode: {res.retcode} | Comment: {res.comment}")
+            logger.critical(f"[FAIL] [BROKER_REJECTION] {symbol} {direction} | Retcode: {res.retcode}")
             return False
             
     except HTTPException:
