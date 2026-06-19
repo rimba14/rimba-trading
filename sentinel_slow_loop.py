@@ -876,7 +876,7 @@ _LAST_UPDATE: Dict[str, float] = {}
 ORACLE_COOLDOWN = 60.0
 
 
-from pre_execution_gate import run_all_gates
+from pre_execution_gate import run_all_gates, GateContext, PreExecutionVerdict
 import MetaTrader5 as mt5
 import requests
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -893,11 +893,131 @@ def _post_to_sniper(payload: Dict[str, Any], url: str):
     response.raise_for_status()
     return response
 
+def _evaluate_execution_gates(payload: Dict[str, Any]) -> PreExecutionVerdict:
+    """Prepares parameters and evaluates all pre-execution gates."""
+    symbol = payload.get('symbol', '')
+    direction = payload.get('direction', '')
+    regime_key = payload.get('wasserstein_state', 'NORMAL')
+    ticket_ref = payload.get('tag', str(int(time.time())))
+
+    account_info = mt5.account_info()
+    current_equity = account_info.equity if account_info else 0.0
+
+    symbol_info = mt5.symbol_info(symbol)
+    if symbol_info:
+        entry_price = symbol_info.ask if direction == 'BUY' else symbol_info.bid
+    else:
+        entry_price = 0.0
+
+    sl_price = payload.get('sl', 0.0)
+    tp_price = payload.get('tp', 0.0)
+    sl_distance = abs(entry_price - sl_price) if sl_price > 0 else 0.0
+    tp_distance = abs(tp_price - entry_price) if tp_price > 0 else 0.0
+
+    # Approximate Risk and Heat for Gate check
+    kelly_lots = payload.get('size_multiplier', 1.0) * 0.01  # baseline approx
+
+    asset_class = "CRYPTO" if symbol.endswith("USD") and len(symbol) > 6 else "FOREX"
+    if symbol in ["NAS100", "US30", "SP500", "US2000", "HK50", "GER40"]:
+        asset_class = "INDEX"
+
+    risk_usd = current_equity * 0.01
+    current_portfolio_heat = current_equity * 0.05
+    amnesia_lock_registry = {}
+
+    context = GateContext(
+        symbol=symbol, direction=direction, asset_class=asset_class,
+        regime=regime_key, ticket_ref=str(ticket_ref),
+        kelly_lots=kelly_lots, entry_price=entry_price,
+        sl_distance=sl_distance, tp_distance=tp_distance,
+        risk_usd=risk_usd, equity=current_equity,
+        current_heat_usd=current_portfolio_heat,
+        embargo_registry=amnesia_lock_registry
+    )
+
+    return run_all_gates(context)
+
+def _stage_for_hitl(payload: Dict[str, Any]):
+    """Stages signal for Human-In-The-Loop approval."""
+    logging.info(f"[COGNITION_ROUTE] Intercepting signal for {payload['symbol']} (HITL Enforcement Active).")
+
+    pending_path = Path("C:/Sentinel_Project/pending_approvals.json")
+    pending_path.parent.mkdir(parents=True, exist_ok=True)
+
+    pending_trades = []
+    if pending_path.exists():
+        try:
+            with open(pending_path, "r") as f:
+                content = f.read().strip()
+                if content:
+                    pending_trades = json.loads(content)
+        except Exception as e:
+            logging.error(f"[HITL_QUEUE_ERR] Failed to load pending approvals: {e}")
+
+    # Generate sequential Trade_ID
+    next_id = 1
+    if pending_trades:
+        try:
+            ids = [int(t.get("Trade_ID", "0")) for t in pending_trades if t.get("Trade_ID", "").isdigit()]
+            if ids:
+                next_id = max(ids) + 1
+        except:
+            pass
+    trade_id_str = f"{next_id:03d}"
+
+    new_trade = {
+        "Trade_ID": trade_id_str,
+        "Asset": payload.get("symbol", "UNKNOWN"),
+        "Direction": payload.get("direction", "HOLD"),
+        "Entry_Type": "Market",
+        "Stop_Loss": f"{payload.get('sl', 0.0):.5f}",
+        "Take_Profit": f"{payload.get('tp', 0.0):.5f}",
+        "Conviction_Score": f"{payload.get('conviction', 0.5):.2f}",
+        "Status": "PENDING_HUMAN_APPROVAL",
+        "Timestamp": time.time(),
+        "Original_Payload": payload
+    }
+
+    pending_trades.append(new_trade)
+
+    # Prune stale trades (>15 mins old) from queue
+    now = time.time()
+    active_trades = [t for t in pending_trades if now - t.get("Timestamp", 0) <= 900]
+    for t in pending_trades:
+        if now - t.get("Timestamp", 0) > 900:
+            logging.warning(f"[HITL_STALE] Pruning stale trade {t.get('Trade_ID')} for {t.get('Asset')}.")
+
+    # Write updated approvals back to file
+    try:
+        with open(pending_path, "w") as f:
+            json.dump(active_trades, f, indent=2)
+    except Exception as e:
+        logging.error(f"[HITL_QUEUE_ERR] Failed to write pending approvals: {e}")
+
+    # Formatted terminal output
+    print("\n" + "="*80)
+    print("🚨🚨🚨 [HUMAN-IN-THE-LOOP GATING] NEW TRADE PENDING APPROVAL 🚨🚨🚨")
+    print("="*80)
+    print(json.dumps({
+        "Trade_ID": new_trade["Trade_ID"],
+        "Asset": new_trade["Asset"],
+        "Direction": new_trade["Direction"],
+        "Entry_Type": new_trade["Entry_Type"],
+        "Stop_Loss": new_trade["Stop_Loss"],
+        "Take_Profit": new_trade["Take_Profit"],
+        "Conviction_Score": new_trade["Conviction_Score"],
+        "Status": new_trade["Status"]
+    }, indent=2))
+    print("="*80)
+    print(f"Action Required: Run 'python hitl_push.py --trade {new_trade['Trade_ID']}' to approve and execute.")
+    print("="*80 + "\n")
+
 def push_to_orchestrator(payload: Dict[str, Any]):
     """Direct ultra-low-latency execution bridge (Phase 5)."""
     endpoint_url = os.getenv("EXECUTION_ENDPOINT_URL")
     if endpoint_url:
         endpoint_url = endpoint_url.strip("'").strip('"').rstrip('/')
+
     if not endpoint_url:
         logging.error("[COGNITION_ROUTE] EXECUTION_ENDPOINT_URL not found in .env. Falling back to local queue.")
         fname = SIGNAL_DIR / f"sig_{payload['symbol']}_{int(time.time())}.json"
@@ -905,139 +1025,21 @@ def push_to_orchestrator(payload: Dict[str, Any]):
             json.dump(payload, fh, indent=2)
         return
 
-
     try:
-        # --- PHASE 4 PRE-EXECUTION GATE ---
-        import MetaTrader5 as mt5
-        symbol = payload.get('symbol', '')
-        direction = payload.get('direction', '')
-        regime_key = payload.get('wasserstein_state', 'NORMAL')
-        ticket_ref = payload.get('tag', str(int(time.time())))
-        
-        account_info = mt5.account_info()
-        current_equity = account_info.equity if account_info else 0.0
-        
-        symbol_info = mt5.symbol_info(symbol)
-        if symbol_info:
-            entry_price = symbol_info.ask if direction == 'BUY' else symbol_info.bid
-        else:
-            entry_price = 0.0
-            
-        sl_price = payload.get('sl', 0.0)
-        tp_price = payload.get('tp', 0.0)
-        sl_distance = abs(entry_price - sl_price) if sl_price > 0 else 0.0
-        tp_distance = abs(tp_price - entry_price) if tp_price > 0 else 0.0
-        
-        # Approximate Risk and Heat for Gate check (as these aren't directly in payload)
-        # Using placeholder 0.0 if not available, or calculating based on Kelly sizing later.
-        kelly_lots = payload.get('size_multiplier', 1.0) * 0.01  # baseline approx
-        
-        # We need an asset class. Simplistic fallback:
-        asset_class = "CRYPTO" if symbol.endswith("USD") and len(symbol) > 6 else "FOREX"
-        if symbol in ["NAS100", "US30", "SP500", "US2000", "HK50", "GER40"]:
-            asset_class = "INDEX"
-            
-        risk_usd = current_equity * 0.01  # Placeholder approximation for the gate
-        current_portfolio_heat = current_equity * 0.05 # Placeholder approximation for the gate
-        amnesia_lock_registry = {} # Placeholder
-
-        verdict = run_all_gates(
-            symbol=symbol, direction=direction, asset_class=asset_class,
-            regime=regime_key, ticket_ref=str(ticket_ref),
-            kelly_lots=kelly_lots, entry_price=entry_price,
-            sl_distance=sl_distance, tp_distance=tp_distance,
-            risk_usd=risk_usd, equity=current_equity,
-            current_heat_usd=current_portfolio_heat,
-            embargo_registry=amnesia_lock_registry,
-        )
-
+        # 1. Evaluate Pre-Execution Gates
+        verdict = _evaluate_execution_gates(payload)
         if not verdict.approved:
             logging.error(f"[GATE_LAYER] SIGNAL BLOCKED: {verdict.summary()}")
-            # drop_to_shap_diagnostics: JSON dump
-            diag_file = SIGNAL_DIR / f"blocked_gate_{symbol}_{int(time.time())}.json"
+            diag_file = SIGNAL_DIR / f"blocked_gate_{payload['symbol']}_{int(time.time())}.json"
             with open(diag_file, "w") as fh:
                 json.dump({"verdict": verdict.summary(), "payload": payload}, fh, indent=2)
-            return   # DO NOT dispatch to Machine B
-        # ----------------------------------
+            return
 
-        # --- HITL EXECUTION GATE INTERCEPT ---
-        logging.info(f"[COGNITION_ROUTE] Intercepting signal for {payload['symbol']} (HITL Enforcement Active).")
-        
-        pending_path = Path("C:/Sentinel_Project/pending_approvals.json")
-        pending_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        pending_trades = []
-        if pending_path.exists():
-            try:
-                with open(pending_path, "r") as f:
-                    content = f.read().strip()
-                    if content:
-                        pending_trades = json.loads(content)
-            except Exception as e:
-                logging.error(f"[HITL_QUEUE_ERR] Failed to load pending approvals: {e}")
-                
-        # Generate sequential Trade_ID
-        next_id = 1
-        if pending_trades:
-            try:
-                ids = [int(t.get("Trade_ID", "0")) for t in pending_trades if t.get("Trade_ID", "").isdigit()]
-                if ids:
-                    next_id = max(ids) + 1
-            except:
-                pass
-        trade_id_str = f"{next_id:03d}"
-        
-        new_trade = {
-            "Trade_ID": trade_id_str,
-            "Asset": payload.get("symbol", "UNKNOWN"),
-            "Direction": payload.get("direction", "HOLD"),
-            "Entry_Type": "Market",
-            "Stop_Loss": f"{payload.get('sl', 0.0):.5f}",
-            "Take_Profit": f"{payload.get('tp', 0.0):.5f}",
-            "Conviction_Score": f"{payload.get('conviction', 0.5):.2f}",
-            "Status": "PENDING_HUMAN_APPROVAL",
-            "Timestamp": time.time(),
-            "Original_Payload": payload
-        }
-        
-        pending_trades.append(new_trade)
-        
-        # Prune stale trades (>15 mins old) from queue
-        now = time.time()
-        active_trades = []
-        for t in pending_trades:
-            ts = t.get("Timestamp", 0)
-            if now - ts > 900:
-                logging.warning(f"[HITL_STALE] Pruning stale trade {t.get('Trade_ID')} for {t.get('Asset')}.")
-            else:
-                active_trades.append(t)
-                
-        # Write updated approvals back to file
-        try:
-            with open(pending_path, "w") as f:
-                json.dump(active_trades, f, indent=2)
-        except Exception as e:
-            logging.error(f"[HITL_QUEUE_ERR] Failed to write pending approvals: {e}")
-            
-        # Formatted terminal output
-        print("\n" + "="*80)
-        print("🚨🚨🚨 [HUMAN-IN-THE-LOOP GATING] NEW TRADE PENDING APPROVAL 🚨🚨🚨")
-        print("="*80)
-        print(json.dumps({
-            "Trade_ID": new_trade["Trade_ID"],
-            "Asset": new_trade["Asset"],
-            "Direction": new_trade["Direction"],
-            "Entry_Type": new_trade["Entry_Type"],
-            "Stop_Loss": new_trade["Stop_Loss"],
-            "Take_Profit": new_trade["Take_Profit"],
-            "Conviction_Score": new_trade["Conviction_Score"],
-            "Status": new_trade["Status"]
-        }, indent=2))
-        print("="*80)
-        print(f"Action Required: Run 'python hitl_push.py --trade {new_trade['Trade_ID']}' to approve and execute.")
-        print("="*80 + "\n")
+        # 2. Stage for Human-In-The-Loop Approval
+        _stage_for_hitl(payload)
+
     except Exception as e:
-        logging.error(f"[COGNITION_ROUTE] [FAIL] Error handling HITL staging logic: {e}")
+        logging.error(f"[COGNITION_ROUTE] [FAIL] Error in orchestration pipeline: {e}\n{traceback.format_exc()}")
 
 # -- Main Oracle Update --------------------------------------------------------
 def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
