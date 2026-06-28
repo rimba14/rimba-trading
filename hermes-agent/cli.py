@@ -10939,13 +10939,13 @@ def main(
     # Also install signal handlers in single-query / `-q` mode.  Interactive
     # mode registers its own inside HermesCLI.run(), but `-q` runs
     # cli.agent.run_conversation() below and AIAgent spawns worker threads
-    # for tools — so when SIGTERM arrives on the main thread, raising
-    # KeyboardInterrupt only unwinds the main thread, not the worker
-    # running _wait_for_process.  Python then exits, the child subprocess
-    # (spawned with os.setsid, its own process group) is reparented to
-    # init and keeps running as an orphan.
+    # for tools — so when SIGTERM/SIGINT arrives on the main thread, raising
+    # KeyboardInterrupt immediately only unwinds the main thread, not the
+    # worker running _wait_for_process.  Python then exits, the child
+    # subprocess (spawned with os.setsid, its own process group) is
+    # reparented to init and keeps running as an orphan.
     #
-    # Fix: route SIGTERM/SIGHUP through agent.interrupt() which sets the
+    # Fix: route SIGTERM/SIGHUP/SIGINT through agent.interrupt() which sets the
     # per-thread interrupt flag the worker's poll loop checks every 200 ms.
     # Give the worker a grace window to call _kill_process (SIGTERM to the
     # process group, then SIGKILL after 1 s), then raise KeyboardInterrupt
@@ -10969,6 +10969,7 @@ def main(
     try:
         import signal as _signal
         _signal.signal(_signal.SIGTERM, _signal_handler_q)
+        _signal.signal(_signal.SIGINT, _signal_handler_q)
         if hasattr(_signal, "SIGHUP"):
             _signal.signal(_signal.SIGHUP, _signal_handler_q)
     except Exception:
