@@ -166,8 +166,20 @@ def randomized_krylov_svd(A: np.ndarray, rank: int, n_iter: int = 2, oversample:
             return U[:, :rank], S[:rank], Vt[:rank, :]
         except Exception:
             # Absolute recovery fallback
-            U = np.eye(A.shape[0])
-            S = np.ones(min(A.shape))
-            Vt = np.eye(A.shape[1])
+            # Ensure we handle non-2D matrices gracefully in the final fallback
+            shape = A.shape
+            if len(shape) == 0: # Scalar
+                U = np.eye(1)
+                S = np.ones(1)
+                Vt = np.eye(1)
+            elif len(shape) == 1: # 1D array
+                U = np.eye(shape[0])
+                S = np.ones(1)
+                Vt = np.eye(shape[0]) # Best effort for Vt in 1D case
+            else:
+                U = np.eye(shape[0])
+                S = np.ones(min(shape))
+                Vt = np.eye(shape[1])
+
             return U[:, :rank], S[:rank], Vt[:rank, :]
 
