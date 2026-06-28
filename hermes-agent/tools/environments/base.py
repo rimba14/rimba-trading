@@ -481,14 +481,16 @@ class BaseEnvironment(ABC):
                         if not chunk:
                             break  # true EOF — all writers closed
                         output_chunks.append(decoder.decode(chunk))
-                        idle_after_exit = 0
-                    elif proc.poll() is not None:
-                        # bash is gone and the pipe was idle for ~100ms.  Give
-                        # it two more cycles to catch any buffered tail, then
-                        # stop — otherwise we wait forever on a grandchild pipe.
+
+                    if proc.poll() is not None:
+                        # bash is gone.  Give it a few cycles to catch any
+                        # buffered tail, then stop — otherwise we wait
+                        # forever on a grandchild pipe.
                         idle_after_exit += 1
                         if idle_after_exit >= 3:
                             break
+                    elif ready:
+                        idle_after_exit = 0
             finally:
                 # Flush any bytes buffered mid-sequence.  With ``errors="replace"``
                 # this emits U+FFFD for any final incomplete sequence rather than

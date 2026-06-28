@@ -153,7 +153,10 @@ class TestInitSessionFailure:
             mock = MagicMock()
             mock.poll.return_value = 0
             mock.returncode = 0
-            mock.stdout = iter([])
+            # Mock stdout with a fileno method to avoid thread exceptions in _drain
+            mock_stdout = MagicMock()
+            mock_stdout.fileno.return_value = 999
+            mock.stdout = mock_stdout
             return mock
 
         env._run_bash = mock_run_bash
