@@ -1,6 +1,16 @@
 import time
 import concurrent.futures
+import requests
 from unittest.mock import MagicMock
+
+def fetch_benchmarks(url):
+    try:
+        response = requests.get(url, timeout=5)
+        if response.status_code == 200:
+            return response.json()
+        return None
+    except Exception:
+        return None
 
 def mt5_symbol_info_tick(symbol):
     tick_mock = MagicMock()
@@ -45,10 +55,11 @@ def optimized_code():
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(watchlist))) as executor:
         executor.map(process_symbol, watchlist)
 
-start = time.time()
-original_code()
-print(f"Original: {time.time() - start:.4f}s")
+if __name__ == "__main__":
+    start = time.time()
+    original_code()
+    print(f"Original: {time.time() - start:.4f}s")
 
-start = time.time()
-optimized_code()
-print(f"Optimized: {time.time() - start:.4f}s")
+    start = time.time()
+    optimized_code()
+    print(f"Optimized: {time.time() - start:.4f}s")
