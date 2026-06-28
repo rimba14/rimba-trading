@@ -2965,6 +2965,11 @@ class AIAgent:
                 model=self.model,
             )
             start_idx = len(conversation_history) if conversation_history else 0
+            # If conversation_history is longer than current messages, it's stale
+            # (likely from a pre-compression state) and should be ignored.
+            if start_idx > len(messages):
+                start_idx = 0
+
             flush_from = max(start_idx, self._last_flushed_db_idx)
             for msg in messages[flush_from:]:
                 role = msg.get("role", "unknown")
