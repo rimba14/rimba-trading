@@ -559,6 +559,9 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
     # Fetch account info early to offload I/O and pass to downstream gates
     account_info = await get_cached_account_info_async()
 
+    # Fix: Unify ATR logic across Sizing, SL, and TP strictly to D1 Structural ATR.
+    d1_atr = calculate_structural_atr_d1(signal.symbol, period=14)
+
     # v30.50-CADES Health Size Multiplier Check
     try:
         config = load_risk_config()
@@ -576,7 +579,7 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
         lot_size = signal.override_lot
         logger.warning(f"[{signal.symbol}] USING MANUAL LOT OVERRIDE: {lot_size}")
     else:
-        lot_size = await calculate_kelly_lot_async(signal.symbol, signal.conviction, acc=account_info)
+        lot_size = await calculate_kelly_lot_async(signal.symbol, signal.conviction, acc=account_info, current_atr=d1_atr)
         
     if lot_size <= 0:
         logger.warning(f"[{signal.symbol}] Signal REJECTED: Lot size <= 0")
@@ -638,7 +641,8 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
         "vrs": signal.vrs if signal.vrs is not None else 1.0,
         "is_fuzzing": is_fuzzing,
         "strategy_type": signal.strategy_type,
-        "override_lot": float(signal.override_lot) if signal.override_lot else 0.0
+        "override_lot": float(signal.override_lot) if signal.override_lot else 0.0,
+        "atr_d1_struct": d1_atr
     }
     success = await perform_mt5_trade(
         signal.symbol,
@@ -1032,7 +1036,13 @@ async def run_composite_preflight_checklist(
     if acc is None or info is None:
         return False, "Point 2 Fail: Failed to fetch account/symbol info"
 
-    current_atr = calculate_structural_atr_d1(symbol, period=14)
+    current_atr = 0.0
+    if payload is not None and isinstance(payload, dict):
+        current_atr = payload.get('atr_d1_struct', 0.0)
+
+    if current_atr <= 0:
+        current_atr = calculate_structural_atr_d1(symbol, period=14)
+
     point_val = info.trade_tick_value / (info.trade_tick_size / info.point) if info.trade_tick_size > 0 else info.trade_tick_value
     risk_budget = acc.balance * 0.02
     multiplier = get_structural_multiplier(symbol)
@@ -1308,7 +1318,7 @@ def calculate_micro_price(bid: float, ask: float, bid_vol: float, ask_vol: float
     if total_vol <= 0: return (bid + ask) / 2.0
     return (bid * ask_vol + ask * bid_vol) / total_vol
 
-def calculate_kelly_lot(symbol, conviction, acc=None):
+def calculate_kelly_lot(symbol, conviction, acc=None, current_atr=None):
     info = mt5.symbol_info(symbol)
     tick = mt5.symbol_info_tick(symbol)
     if acc is None:
@@ -1333,7 +1343,8 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
     
     # â”€â”€ v25.0: Align Sizing SL with Execution SL (D1 Structural ATR) â”€â”€
     direction = "BUY" if conviction > 0.5 else "SELL"
-    current_atr = calculate_structural_atr_d1(symbol, period=14)
+    if current_atr is None:
+        current_atr = calculate_structural_atr_d1(symbol, period=14)
     multiplier = get_structural_multiplier(symbol)
 
     spread = tick.ask - tick.bid
@@ -1449,14 +1460,14 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
     lot = max(min(lot, info.volume_max), 0.0) 
     return lot
 
-async def calculate_kelly_lot_async(symbol, conviction, acc=None):
+async def calculate_kelly_lot_async(symbol, conviction, acc=None, current_atr=None):
     """
     Non-blocking async version of positions sizing.
     Offloads synchronous logic to thread.
     """
     if acc is None:
         acc = await get_cached_account_info_async()
-    return await asyncio.to_thread(calculate_kelly_lot, symbol, conviction, acc=acc)
+    return await asyncio.to_thread(calculate_kelly_lot, symbol, conviction, acc=acc, current_atr=current_atr)
 
 
 def calculate_ac_trajectory(
@@ -1746,7 +1757,9 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
 
         # Directive 1: CADES Conviction-Scaled TP & Structural SL (v23.14 Architecture)
         # Fix: Unify ATR logic across Sizing, SL, and TP strictly to D1 Structural ATR.
-        structural_atr = calculate_structural_atr_d1(symbol, period=14)
+        structural_atr = alpha_features.get('atr_d1_struct') if alpha_features else 0.0
+        if not structural_atr or structural_atr <= 0:
+            structural_atr = calculate_structural_atr_d1(symbol, period=14)
         
         # 1. Server-Side Hard Anchor (Institutional Risk Topology)
         # v30.98: Use asset-class multiplier from get_structural_multiplier (6.0 for forex)
@@ -1861,11 +1874,13 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                         positions = mt5.positions_get(ticket=ticket)
                         if positions:
                             pos = positions[0]
-                            alpha_features = {'P': conviction, 'atr': current_atr, 'vpin': vpin}
+                            # Use structural_atr consistently
+                            child_alpha = (alpha_features.copy() if alpha_features else {})
+                            child_alpha.update({'P': conviction, 'atr': structural_atr, 'vpin': vpin})
                             info = mt5.symbol_info(pos.symbol)
                             if info:
                                 # Directive 1: Implement the Dynamic ATR Floor (v25.0)
-                                raw_atr = current_atr
+                                raw_atr = structural_atr
                                 # Fallback to 0.25% of the open price if raw_atr is dangerously small
                                 price_based_min = pos.price_open * 0.0025 
                                 # Check against the broker's legally required minimum stop level
@@ -1895,7 +1910,7 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                                 sl_dist = tfm_dist * grid_expansion_scalar
                                 # Secure TP Calculation
                                 try:
-                                    p_val = float(alpha_features.get('P', conviction))
+                                    p_val = float(child_alpha.get('P', conviction))
                                 except (ValueError, TypeError):
                                     p_val = 0.80
 
@@ -1905,7 +1920,7 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                                 tp_dist = tp_multiplier * true_atr * tp_skew_scalar # Tighten TP bounds incrementally
                                 
                                 # Assume active_regime is passed in the alpha_features payload
-                                active_regime = alpha_features.get('regime')
+                                active_regime = child_alpha.get('regime')
                                 if not active_regime:
                                     try:
                                         from arcticdb import Arctic
@@ -2053,12 +2068,14 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                     logger.warning(f"[POST-EXEC VERIFY] Ticket #{ticket} comment mismatch: expected '{AGENT_SIGNATURE}', got '{pos.comment}'. Possible broker truncation or injection.")
                 else:
                     logger.info(f"[POST-EXEC VERIFY] Ticket #{ticket} comment verified: '{pos.comment}'")
-                current_atr = calculate_structural_atr_d1(pos.symbol, 14)
-                alpha_features = {'P': conviction, 'atr': current_atr, 'vpin': vpin}
+
+                # Use structural_atr consistently
+                final_alpha = (alpha_features.copy() if alpha_features else {})
+                final_alpha.update({'P': conviction, 'atr': structural_atr, 'vpin': vpin})
                 info = mt5.symbol_info(pos.symbol)
                 if info:
                     # Directive 1: Implement the Dynamic ATR Floor
-                    raw_atr = float(alpha_features.get('atr', current_atr))
+                    raw_atr = structural_atr
                     # Fallback to 0.25% of the open price if raw_atr is dangerously small
                     price_based_min = pos.price_open * 0.0025 
                     # Check against the broker's legally required minimum stop level
@@ -2087,7 +2104,7 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                     sl_dist = tfm_dist * grid_expansion_scalar
                     # Secure TP Calculation
                     try:
-                        p_val = float(alpha_features.get('P', conviction))
+                        p_val = float(final_alpha.get('P', conviction))
                     except (ValueError, TypeError):
                         p_val = 0.80
 
@@ -2097,7 +2114,7 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                     tp_dist = tp_multiplier * true_atr * tp_skew_scalar # Tighten TP bounds incrementally
                     
                     # Assume active_regime is passed in the alpha_features payload
-                    active_regime = alpha_features.get('regime')
+                    active_regime = final_alpha.get('regime')
                     if not active_regime:
                         try:
                             from arcticdb import Arctic
