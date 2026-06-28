@@ -8837,10 +8837,8 @@ class AIAgent:
                     # pre-compression length.
                     conversation_history = None
                     # Fix: reset retry counters after compression so the model
-                    # gets a fresh budget on the compressed context.  Without
-                    # this, pre-compression retries carry over and the model
-                    # hits "(empty)" immediately after compression-induced
-                    # context loss.
+                    # gets a fresh chance to recover if it fails again
+                    retry_count = 0
                     self._empty_content_retries = 0
                     self._thinking_prefill_retries = 0
                     self._last_content_with_tools = None
@@ -10834,10 +10832,15 @@ class AIAgent:
             if restart_with_compressed_messages:
                 api_call_count -= 1
                 self.iteration_budget.refund()
-                # Count compression restarts toward the retry limit to prevent
-                # infinite loops when compression reduces messages but not enough
-                # to fit the context window.
-                retry_count += 1
+                # Fix: reset retry counters after compression so the model
+                # gets a fresh chance to recover if it fails again
+                retry_count = 0
+                self._empty_content_retries = 0
+                self._thinking_prefill_retries = 0
+                self._last_content_with_tools = None
+                self._last_content_tools_all_housekeeping = False
+                self._mute_post_response = False
+
                 restart_with_compressed_messages = False
                 continue
 
@@ -11368,6 +11371,14 @@ class AIAgent:
                         # _flush_messages_to_session_db writes compressed messages
                         # to the new session (see preflight compression comment).
                         conversation_history = None
+
+                        # Fix: reset retry counters after compression so the model
+                        # gets a fresh chance to recover if it fails again
+                        self._empty_content_retries = 0
+                        self._thinking_prefill_retries = 0
+                        self._last_content_with_tools = None
+                        self._last_content_tools_all_housekeeping = False
+                        self._mute_post_response = False
                     
                     # Save session log incrementally (so progress is visible even if interrupted)
                     self._session_messages = messages
