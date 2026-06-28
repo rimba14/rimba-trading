@@ -80,7 +80,7 @@ async def run_v23_3_audit():
 
     # 4. Risk Loop (Port 8001)
     try:
-        resp = requests.get("http://localhost:8001/status", timeout=2)
+        resp = await asyncio.to_thread(requests.get, "http://localhost:8001/status", timeout=2)
         if resp.status_code == 200:
             report.append(f"[RISK] Risk Agent (8001): ONLINE (Version: {resp.json().get('version')})")
         else:
