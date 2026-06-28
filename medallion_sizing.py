@@ -2,6 +2,9 @@ import MetaTrader5 as mt5
 import numpy as np
 import pandas as pd
 import os
+import json
+import logging
+import traceback
 
 # Model Paths
 MODEL_PATH = "C:\\Sentinel_Project\\medallion_model.json"
@@ -30,10 +33,11 @@ MAX_ACCOUNT_RISK_CAP = 0.20 # Enforced: 20% Total Portfolio Heat Cap
 def get_dynamic_risk_params():
     params = {"kelly_fraction": KELLY_FRACTION}
     try:
-        import json
-        with open("C:/Sentinel_Project/dynamic_risk_params.json", "r") as f:
-            data = json.load(f)
-            if "kelly_fraction" in data: params["kelly_fraction"] = float(data["kelly_fraction"])
+        if os.path.exists("C:/Sentinel_Project/dynamic_risk_params.json"):
+            with open("C:/Sentinel_Project/dynamic_risk_params.json", "r") as f:
+                data = json.load(f)
+                if "kelly_fraction" in data:
+                    params["kelly_fraction"] = float(data["kelly_fraction"])
     except Exception:
         pass
     return params
@@ -96,16 +100,9 @@ def calculate_hcs(df, sentiment_score):
         
     return hcs
 
-def get_medallion_size(symbol, account_info, atr, hcs, features=None, size_mult=1.0, kronos_prob=None):
-    """
-    Secondary Model (Meta-Labeling): Institutional Kelly Sizing
-    Augmented by Kronos Cognition Bridge (Phase 165)
-    Integrated with Conformal Uncertainty & Epistemic Gate (Amendment VII)
-    """
-    equity = account_info.get('equity', 1000.0)
-    
+def _check_initial_vetoes(features, hcs):
+    """Handles Epistemic validation, Zombie state, and structural (HCS) gates."""
     # Conformal Epistemic Validation check
-    features = features or {}
     if features.get("trust_gate_failed", False):
         return {
             "calculated_risk_dollars": 0.0000,
@@ -129,20 +126,19 @@ def get_medallion_size(symbol, account_info, atr, hcs, features=None, size_mult=
     if hcs < 2:
         return {"calculated_risk_dollars": 0.0, "kelly_f": 0.0, "win_prob": 0.0, "hcs": hcs}
 
-    # 2. Extract strictly independent probability (p) from XGBoost
+    return None
+
+def _get_blended_probability(features, kronos_prob):
+    """Extracts XGBoost inference and blends with Kronos probability."""
+    p_xgb = np.nan
     model = _get_ml_model()
     if model and features:
         try:
             f_df = pd.DataFrame([{k: features.get(k, 0.0) for k in FEATURE_KEYS}])
             p_xgb = float(model.predict_proba(f_df)[0][1])
         except Exception as e:
-            import logging
-            import traceback
             logging.error(f"CRITICAL INFERENCE FAILURE (XGBoost): {e}")
             logging.error(traceback.format_exc())
-            p_xgb = np.nan
-    else:
-        p_xgb = np.nan
 
     # 3. Kronos Blending / Override (Layer 3 Cognition)
     if kronos_prob is not None:
@@ -156,8 +152,10 @@ def get_medallion_size(symbol, account_info, atr, hcs, features=None, size_mult=
             print(f"[MEDALLION] Cognition Blend: {p:.3f} (Kronos: {kronos_prob:.2f}, XGB: {p_xgb:.2f})")
     else:
         p = p_xgb
+    return p
 
-    # 4. Risk-Reward Ratio (b)
+def _calculate_kelly_fraction(p, features):
+    """Handles raw Kelly calculation and conformal uncertainty scaling."""
     b = 1.5 
     q = 1.0 - p
     
@@ -174,7 +172,6 @@ def get_medallion_size(symbol, account_info, atr, hcs, features=None, size_mult=
     uncertainty_width = float(features.get("uncertainty_width", 0.0))
     scaling_factor = 1.0
     try:
-        import json
         if os.path.exists("C:/Sentinel_Project/dynamic_risk_params.json"):
             with open("C:/Sentinel_Project/dynamic_risk_params.json", "r") as f:
                 data = json.load(f)
@@ -183,14 +180,17 @@ def get_medallion_size(symbol, account_info, atr, hcs, features=None, size_mult=
         pass
         
     final_kelly_fraction = base_kelly_fraction * max(0.0, 1.0 - (uncertainty_width * scaling_factor))
-    
+    return f_raw * final_kelly_fraction
+
+def _finalize_risk_allocation(f_kelly_base, atr, size_mult, equity, p, hcs):
+    """Handles ATR volatility scaling and final risk cap enforcement."""
     # Phase 4 Action 2: ATR Volatility Scaling
     atr_scalar = 1.0
     if atr > 0.0001:
         # Inverse relationship: smaller size for high volatility, capped at 2x
         atr_scalar = min(2.0, 0.01 / atr)
         
-    f_kelly = max(0, f_raw) * final_kelly_fraction * size_mult * atr_scalar
+    f_kelly = max(0, f_kelly_base) * size_mult * atr_scalar
     
     # Enforce the 2% maximum absolute risk cap per idea
     risk_dollars = equity * min(f_kelly, RISK_BUDGET_PCT)
@@ -201,6 +201,29 @@ def get_medallion_size(symbol, account_info, atr, hcs, features=None, size_mult=
         "win_prob": round(p, 3),
         "hcs": hcs
     }
+
+def get_medallion_size(symbol, account_info, atr, hcs, features=None, size_mult=1.0, kronos_prob=None):
+    """
+    Secondary Model (Meta-Labeling): Institutional Kelly Sizing
+    Augmented by Kronos Cognition Bridge (Phase 165)
+    Integrated with Conformal Uncertainty & Epistemic Gate (Amendment VII)
+    """
+    equity = account_info.get('equity', 1000.0)
+    features = features or {}
+
+    # 1. Initial Veto Gates
+    veto_dict = _check_initial_vetoes(features, hcs)
+    if veto_dict:
+        return veto_dict
+
+    # 2. Probability Generation & Blending
+    p = _get_blended_probability(features, kronos_prob)
+
+    # 3. Kelly & Uncertainty Scaling
+    f_kelly_base = _calculate_kelly_fraction(p, features)
+
+    # 4. ATR Scaling & Final Risk Caps
+    return _finalize_risk_allocation(f_kelly_base, atr, size_mult, equity, p, hcs)
 
 def check_portfolio_gates(symbol, current_positions, equity):
     """
