@@ -218,9 +218,18 @@ def test_non_persistent_cleanup_removes_container(monkeypatch):
 
     env.cleanup()
 
-    # Should have stop and rm calls via Popen
-    stop_cmds = [c for c in popen_cmds if container_id in str(c) and "stop" in str(c)]
+    # Should have stop and rm calls via Popen (secure list-of-args format)
+    stop_cmds = [
+        c for c in popen_cmds
+        if isinstance(c, list) and c[0] == "bash" and "stop" in c[2] and c[5] == container_id
+    ]
     assert len(stop_cmds) >= 1, f"cleanup() should schedule docker stop for {container_id}"
+
+    rm_cmds = [
+        c for c in popen_cmds
+        if isinstance(c, list) and c[0] == "bash" and "rm -f" in c[2] and c[5] == container_id
+    ]
+    assert len(rm_cmds) >= 1, f"cleanup() should schedule docker rm for {container_id}"
 
 
 class _FakePopen:
