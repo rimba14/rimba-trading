@@ -1590,7 +1590,7 @@ def calculate_fractal_swing(symbol: str, direction: str, lookback: int = 20) -> 
         distance = max(0.0, fractal_sl - tick.bid)
         return distance
 
-def verify_execution_signature(ticket: int):
+async def verify_execution_signature(ticket: int):
     """
     Directive 4: Post-Execution Signature Audit.
     Assures that the deal comment contains the active AGENT_SIGNATURE.
@@ -1615,12 +1615,16 @@ def verify_execution_signature(ticket: int):
             
             # Write the emergency shutdown flag
             flag_path = r"C:\Sentinel_Project\IDENTITY_BREACH.flag"
-            with open(flag_path, "w", encoding="utf-8") as flag_file:
-                flag_file.write(
-                    f"IDENTITY BREACH: Ticket #{ticket} was executed with legacy/rogue comment '{comment}'.\n"
-                    f"Expected active signature: '{AGENT_SIGNATURE}'.\n"
-                    f"Time of breach: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-                )
+
+            def _write_breach_flag():
+                with open(flag_path, "w", encoding="utf-8") as flag_file:
+                    flag_file.write(
+                        f"IDENTITY BREACH: Ticket #{ticket} was executed with legacy/rogue comment '{comment}'.\n"
+                        f"Expected active signature: '{AGENT_SIGNATURE}'.\n"
+                        f"Time of breach: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    )
+
+            await asyncio.to_thread(_write_breach_flag)
             
             logger.critical(f"[IDENTITY BREACH] Emergency boot block file written: {flag_path}")
             sys.exit(1)
@@ -1857,7 +1861,7 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
                     if res.retcode == mt5.TRADE_RETCODE_DONE:
                         ticket = getattr(res, 'order', getattr(res, 'deal', 0))
                         logger.info(f"[AC] Child order {i+1}/{len(valid_slices)} filled ticket #{ticket}. Attaching SL/TP via ECN-Safe modification...")
-                        verify_execution_signature(ticket)
+                        await verify_execution_signature(ticket)
                         positions = mt5.positions_get(ticket=ticket)
                         if positions:
                             pos = positions[0]
@@ -2034,9 +2038,9 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
         if res.retcode == mt5.TRADE_RETCODE_DONE:
             ticket = getattr(res, 'order', getattr(res, 'deal', 0))
             logger.info(f"[OK] [EXECUTED] {symbol} {direction} {lot} lots at {price} filled ticket #{ticket}. Attaching SL/TP via ECN-Safe modification...")
-            verify_execution_signature(ticket)
+            await verify_execution_signature(ticket)
 
-            # v27.0: Post-Execution Verification â€” confirm broker comment matches AGENT_SIGNATURE
+            # v27.0: Post-Execution Verification — confirm broker comment matches AGENT_SIGNATURE
             deals = mt5.history_deals_get(ticket=ticket)
             if deals:
                 deal = deals[0]
