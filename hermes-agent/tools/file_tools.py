@@ -244,11 +244,16 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
         cached = _file_ops_cache.get(task_id)
     if cached is not None:
         with _env_lock:
-            if task_id in _active_environments:
+            # Verify the task still has an active environment AND that the
+            # environment instance matches what's in our cached file_ops.
+            # If the environment was replaced (e.g. manually cleaned up and
+            # then recreated), the old file_ops object is stale.
+            current_env = _active_environments.get(task_id)
+            if current_env is not None and current_env is cached.env:
                 _last_activity[task_id] = time.time()
                 return cached
             else:
-                # Environment was cleaned up -- invalidate stale cache entry
+                # Environment was cleaned up or replaced -- invalidate stale cache entry
                 with _file_ops_lock:
                     _file_ops_cache.pop(task_id, None)
 

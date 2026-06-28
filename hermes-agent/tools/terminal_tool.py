@@ -1071,17 +1071,20 @@ def _cleanup_inactive_envs(lifetime_seconds: int = 300):
             for task_id, _ in envs_to_stop:
                 _creation_locks.pop(task_id, None)
 
+        # Invalidate stale file_ops cache entry (Bug fix: prevents
+        # ShellFileOperations from referencing a dead sandbox).
+        # We MUST clear the cache inside the lock, otherwise a new tool call
+        # could recreate the sandbox and cache it before Phase 2 clears it.
+        for task_id, _ in envs_to_stop:
+            try:
+                from tools.file_tools import clear_file_ops_cache
+                clear_file_ops_cache(task_id)
+            except ImportError:
+                pass
+
     # Phase 2: stop the actual sandboxes OUTSIDE the lock so other tool calls
     # are not blocked while Modal/Docker sandboxes shut down.
     for task_id, env in envs_to_stop:
-        # Invalidate stale file_ops cache entry (Bug fix: prevents
-        # ShellFileOperations from referencing a dead sandbox)
-        try:
-            from tools.file_tools import clear_file_ops_cache
-            clear_file_ops_cache(task_id)
-        except ImportError:
-            pass
-
         try:
             if hasattr(env, 'cleanup'):
                 env.cleanup()
@@ -1199,16 +1202,16 @@ def cleanup_vm(task_id: str):
         env = _active_environments.pop(task_id, None)
         _last_activity.pop(task_id, None)
 
+        # Invalidate stale file_ops cache entry while holding the lock
+        try:
+            from tools.file_tools import clear_file_ops_cache
+            clear_file_ops_cache(task_id)
+        except ImportError:
+            pass
+
     # Clean up per-task creation lock
     with _creation_locks_lock:
         _creation_locks.pop(task_id, None)
-
-    # Invalidate stale file_ops cache entry
-    try:
-        from tools.file_tools import clear_file_ops_cache
-        clear_file_ops_cache(task_id)
-    except ImportError:
-        pass
 
     if env is None:
         return
