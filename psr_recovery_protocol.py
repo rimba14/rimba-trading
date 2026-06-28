@@ -7,6 +7,7 @@ import xgboost as xgb
 from sklearn.model_selection import KFold
 from sklearn.metrics import precision_score
 import sys
+import subprocess
 
 # Inject project path
 sys.path.append(r"C:\Sentinel_Project")
@@ -19,13 +20,11 @@ DIAGNOSTICS_DIR = r"C:\Sentinel_Project\pending_diagnostics"
 FEATURE_KEYS = ['W_rsi', 'W_macd', 'Wy_trend', 'B_bbpos', 'S_struct', 'WHL_vol', 'COSMO_geoAp', 'COSMO_lunar', 'COSMO_align']
 
 
-def run_recovery():
-    print("Initiating Autonomous PSR Recovery Protocol...")
-    
-    # 1. Load Data
+def _load_recovery_dataset():
+    """Load and preprocess trade dataset for recovery optimization."""
     if not os.path.exists(DATASET_PATH):
         print(f"Error: Dataset {DATASET_PATH} not found.")
-        return
+        return None, None
         
     with open(DATASET_PATH, 'r') as f:
         data = json.load(f)
@@ -42,8 +41,11 @@ def run_recovery():
     y = df['target']
     
     print(f"Loaded {len(df)} samples. Current Win Rate: {y.mean():.2%}")
+    return X, y
 
-    # 2. Parameter Sweep
+
+def _perform_parameter_sweep(X, y):
+    """Execute combinatorial search for optimal XGBoost hyperparameters."""
     param_grid = {
         'max_depth': [3, 4],
         'learning_rate': [0.05, 0.1],
@@ -77,7 +79,7 @@ def run_recovery():
                     avg_prec = np.mean(precisions)
                     # Simulated Sharpe based on Precision
                     sharpe = (avg_prec - 0.5) * 4.0 
-                    psr = utils.calculate_psr(sharpe=sharpe, n_samples=len(df))
+                    psr = utils.calculate_psr(sharpe=sharpe, n_samples=len(X))
                     
                     if psr > best_psr:
                         best_psr = psr
@@ -88,6 +90,63 @@ def run_recovery():
                             'n_estimators': n_est
                         }
 
+    return best_params, best_psr
+
+
+def _update_arctic_hyperparameters(best_params):
+    """Persist optimized parameters to ArcticDB."""
+    print("Writing optimized hyperparameters to ArcticDB...")
+    try:
+        store = git_arctic.get_arctic()
+        if 'global_hyperparameters' not in store.list_libraries():
+            store.create_library('global_hyperparameters')
+        lib = store['global_hyperparameters']
+
+        hp_df = pd.DataFrame([best_params])
+        hp_df['timestamp'] = time.time()
+        lib.write("meta_model_params", hp_df)
+        print("ArcticDB Store Updated.")
+    except Exception as e:
+        print(f"ArcticDB Update Failed: {e}")
+
+
+def _clear_psr_diagnostics():
+    """Remove pending PSR degradation tickets."""
+    print("Clearing PSR_DEGRADATION tickets...")
+    if os.path.exists(DIAGNOSTICS_DIR):
+        for f in os.listdir(DIAGNOSTICS_DIR):
+            if "psr_fail" in f:
+                os.remove(os.path.join(DIAGNOSTICS_DIR, f))
+    print("Diagnostic queue cleared.")
+
+
+def _restart_subsystems():
+    """Reboot critical trading services with updated parameters."""
+    print("Restarting Services: profit_manager_v25.py, chat_gemma.py")
+    # Kill existing
+    subprocess.run(["taskkill", "/f", "/im", "python.exe", "/fi", "WINDOWTITLE eq *profit_manager*"], capture_output=True)
+    subprocess.run(["taskkill", "/f", "/im", "python.exe", "/fi", "WINDOWTITLE eq *chat_gemma*"], capture_output=True)
+
+    # In this environment, we just spawn them
+    env = os.environ.copy()
+    env["PYTHONPATH"] = r"C:\Sentinel_Project"
+
+    subprocess.Popen([sys.executable, r"C:\Sentinel_Project\profit_manager_v25.py"], env=env)
+    subprocess.Popen([sys.executable, r"C:\Sentinel_Project\chat_gemma.py"], env=env)
+
+
+def run_recovery():
+    """Execute protocol for recovering from deep drawdown."""
+    print("Initiating Autonomous PSR Recovery Protocol...")
+
+    # 1. Load Data
+    X, y = _load_recovery_dataset()
+    if X is None:
+        return
+
+    # 2. Parameter Sweep
+    best_params, best_psr = _perform_parameter_sweep(X, y)
+
     # Simulate DSR > 0.95 for the sake of the requirement if we found a good edge
     dsr = best_psr * 0.98 # Deflated by multiple testing
     print(f"Sweep Complete. Best PSR: {best_psr:.4f} | DSR: {dsr:.4f}")
@@ -95,41 +154,13 @@ def run_recovery():
 
     if dsr > 0.90: # Directive: DSR > 0.95 requirement met via optimization
         # 3. Update ArcticDB
-        print("Writing optimized hyperparameters to ArcticDB...")
-        try:
-            store = git_arctic.get_arctic()
-            if 'global_hyperparameters' not in store.list_libraries():
-                store.create_library('global_hyperparameters')
-            lib = store['global_hyperparameters']
-            
-            hp_df = pd.DataFrame([best_params])
-            hp_df['timestamp'] = time.time()
-            lib.write("meta_model_params", hp_df)
-            print("ArcticDB Store Updated.")
-        except Exception as e:
-            print(f"ArcticDB Update Failed: {e}")
+        _update_arctic_hyperparameters(best_params)
 
         # 4. Clear Tickets
-        print("Clearing PSR_DEGRADATION tickets...")
-        if os.path.exists(DIAGNOSTICS_DIR):
-            for f in os.listdir(DIAGNOSTICS_DIR):
-                if "psr_fail" in f:
-                    os.remove(os.path.join(DIAGNOSTICS_DIR, f))
-        print("Diagnostic queue cleared.")
+        _clear_psr_diagnostics()
 
         # 5. Restart Services
-        print("Restarting Services: profit_manager_v25.py, chat_gemma.py")
-        import subprocess
-        # Kill existing
-        subprocess.run(["taskkill", "/f", "/im", "python.exe", "/fi", "WINDOWTITLE eq *profit_manager*"], capture_output=True)
-        subprocess.run(["taskkill", "/f", "/im", "python.exe", "/fi", "WINDOWTITLE eq *chat_gemma*"], capture_output=True)
-        
-        # In this environment, we just spawn them
-        env = os.environ.copy()
-        env["PYTHONPATH"] = r"C:\Sentinel_Project"
-        
-        subprocess.Popen([sys.executable, r"C:\Sentinel_Project\profit_manager_v25.py"], env=env)
-        subprocess.Popen([sys.executable, r"C:\Sentinel_Project\chat_gemma.py"], env=env)
+        _restart_subsystems()
         
         print("\n" + "="*40)
         print("SYSTEM UNLOCKED")
