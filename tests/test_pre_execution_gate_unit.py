@@ -61,23 +61,26 @@ def test_run_all_gates_pass(mocked_mt5, mock_cfg):
         (0, 1.1, 1.1001, 1.1, 1.1, 0, 0, 0) for _ in range(20)
     ]
 
-    verdict = peg.run_all_gates(
-        symbol="EURUSD",
-        direction="BUY",
-        asset_class="FOREX",
-        regime="BULL",
-        ticket_ref="T1",
-        kelly_lots=0.1,
-        entry_price=1.1,
-        sl_distance=0.05,
-        tp_distance=0.15,
-        risk_usd=10.0,
-        equity=10000.0,
-        current_heat_usd=0.0,
-        embargo_registry={}
-    )
+    # Mock datetime to a Tuesday to avoid weekend blackout
+    with patch("pre_execution_gate.datetime") as mock_dt:
+        mock_dt.now.return_value = datetime(2025, 5, 20, 12, 0, 0, tzinfo=pytz.utc) # Tuesday
+        verdict = peg.run_all_gates(
+            symbol="EURUSD",
+            direction="BUY",
+            asset_class="FOREX",
+            regime="BULL",
+            ticket_ref="T1",
+            kelly_lots=0.1,
+            entry_price=1.1,
+            sl_distance=0.05,
+            tp_distance=0.15,
+            risk_usd=10.0,
+            equity=10000.0,
+            current_heat_usd=0.0,
+            embargo_registry={}
+        )
     assert verdict.approved
-    assert "All 8 gates passed" in verdict.summary()
+    assert "All 9 gates passed" in verdict.summary()
 
 def test_run_all_gates_fail_gate0(mocked_mt5, mock_cfg):
     # Force Gate 0 failure
@@ -133,17 +136,18 @@ def test_gate2_leverage_wall(mocked_mt5, mock_cfg):
     assert res.gate == "GATE-2"
 
 def test_gate3_rr_ratio():
-    # Pass BULL
+    # Pass at exactly 1.5R (Directive Zeta minimum)
+    res = peg.gate3_rr_ratio(0.01, 0.015, "BULL")
+    assert res.status == ALLOW
+
+    # Pass above 1.5R
     res = peg.gate3_rr_ratio(0.01, 0.02, "BULL")
     assert res.status == ALLOW
 
-    # Fail BULL (RR < 2.0)
-    res = peg.gate3_rr_ratio(0.01, 0.015, "BULL")
+    # Fail below 1.5R (e.g. 1.4R)
+    res = peg.gate3_rr_ratio(0.01, 0.014, "BULL")
     assert res.status == BLOCK
-
-    # Pass RANGE
-    res = peg.gate3_rr_ratio(0.01, 0.015, "RANGE")
-    assert res.status == ALLOW
+    assert "DIRECTIVE ZETA VETO" in res.message
 
 def test_gate5_risk_cap_and_atr_floor(mocked_mt5, mock_cfg):
     # Pass
