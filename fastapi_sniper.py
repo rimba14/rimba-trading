@@ -1308,60 +1308,29 @@ def calculate_micro_price(bid: float, ask: float, bid_vol: float, ask_vol: float
     if total_vol <= 0: return (bid + ask) / 2.0
     return (bid * ask_vol + ask * bid_vol) / total_vol
 
-def calculate_kelly_lot(symbol, conviction, acc=None):
-    info = mt5.symbol_info(symbol)
-    tick = mt5.symbol_info_tick(symbol)
-    if acc is None:
-        acc = get_cached_account_info()
-    if not info or not tick or not acc: return 0.0
-
-    # â”€â”€ v23.1: Micro-Price Baseline â”€â”€
-    bid_vol = getattr(tick, 'bid_volume', 0.0)
-    ask_vol = getattr(tick, 'ask_volume', 0.0)
-    micro_price = calculate_micro_price(tick.bid, tick.ask, bid_vol, ask_vol)
-    
-    p = abs(conviction - 0.5) + 0.5
-    q = 1.0 - p
-    f_star = p - (q / 1.5)
-    
+def _is_crypto(symbol: str) -> bool:
+    """Checks if the symbol is a cryptocurrency."""
     crypto_keywords = ["BTC", "ETH", "SOL", "XRP", "ADA", "DOT", "LINK", "AVAX", "LTC", "BCH", "TRX", "DOGE"]
-    is_crypto = any(k in symbol.upper() for k in crypto_keywords)
-    active_kelly_fraction = 0.15 if is_crypto else KELLY_FRACTION
-    
-    f_final = min(max(0, f_star * active_kelly_fraction), 0.02 if is_crypto else HARD_RISK_CAP) 
-    risk_usd = acc.equity * f_final
-    
-    # â”€â”€ v25.0: Align Sizing SL with Execution SL (D1 Structural ATR) â”€â”€
-    direction = "BUY" if conviction > 0.5 else "SELL"
+    return any(k in symbol.upper() for k in crypto_keywords)
+
+def _calculate_sl_dist_price(symbol: str, micro_price: float, tick: Any) -> Tuple[float, float]:
+    """Calculates the SL distance in price using D1 Structural ATR."""
     current_atr = calculate_structural_atr_d1(symbol, period=14)
     multiplier = get_structural_multiplier(symbol)
-
-    spread = tick.ask - tick.bid
-    spread_buffer = spread * 1.5
 
     # Unify to D1 Structural ATR strictly
     sl_dist_price = current_atr * multiplier
     
     # Fallback if ATR is 0
     if sl_dist_price <= 0:
+        spread = tick.ask - tick.bid
+        spread_buffer = spread * 1.5
         sl_dist_price = (micro_price * 0.005) + spread_buffer # Default 0.5%
         
-    # â”€â”€ v26.1: ATR-Adjusted Position Sizing â”€â”€
-    sl_dist_points = sl_dist_price / (info.point + 1e-12)
-    point_val = info.trade_tick_value / (info.trade_tick_size / info.point)
-    
-    # Kelly-suggested lot
-    raw_kelly_vol = risk_usd / (sl_dist_points * point_val + 1e-12)
-    kelly_lot = math.floor(raw_kelly_vol / info.volume_step) * info.volume_step
-    
-    # ATR-Adjusted lot
-    max_dollar_risk = acc.balance * 0.02
-    atr_raw_vol = max_dollar_risk / (sl_dist_points * point_val + 1e-12)
-    atr_adjusted_lot = math.floor(atr_raw_vol / info.volume_step) * info.volume_step
-    
-    lot = min(kelly_lot, atr_adjusted_lot)
-    
-    # Directive 2: Target Volatility position sizing scaling
+    return sl_dist_price, current_atr
+
+def _apply_target_vol_scaling(symbol: str, lot: float, current_atr: float, info: Any) -> float:
+    """Applies target volatility scaling to the lot size."""
     try:
         from agents.risk_agent import calculate_volatility_scalar
         vol_scalar = calculate_volatility_scalar(symbol, current_atr)
@@ -1372,11 +1341,13 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
             f"[{symbol}] [TARGET_VOL_SCALING] vol_scalar={vol_scalar:.4f} (current_ATR={current_atr:.5f}) | "
             f"Lot scaled: {lot:.2f} -> {scaled_lot:.2f}"
         )
-        lot = scaled_lot
+        return scaled_lot
     except Exception as e:
         logger.warning(f"[{symbol}] Target Volatility scaling failed: {e}")
-        
-    # --- EDGE DECAY SENTINEL SIZING HOOK (v31.2) ---
+        return lot
+
+def _get_edge_decay_multiplier(symbol: str) -> float:
+    """Retrieves the edge decay multiplier from telemetry."""
     edge_decay_mult = 1.0
     state_file = "oracle_cache/edge_decay_state.json"
     try:
@@ -1396,11 +1367,10 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
     except Exception as e:
         logger.warning(f"[DECAY_SRE_WARN] Telemetry cache {state_file} could not be read or is corrupted ({e})! Enforcing conservative fallback (0.5x risk scaling).")
         edge_decay_mult = 0.5
+    return edge_decay_mult
 
-    lot = lot * edge_decay_mult
-    # -----------------------------------------------
-        
-    # Scale lot by health_size_multiplier from dynamic_risk_params.json
+def _apply_health_scaling(symbol: str, lot: float, info: Any) -> float:
+    """Applies the health size multiplier from risk config."""
     try:
         config = load_risk_config()
         health_mult = config.get("health_size_multiplier", 1.0)
@@ -1414,9 +1384,75 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
             f"[{symbol}] [HEALTH_SCALING] health_size_multiplier={health_mult} | "
             f"Lot scaled: {lot:.4f} -> {scaled_by_health:.4f}"
         )
-        lot = scaled_by_health
+        return scaled_by_health
     except Exception as e:
         logger.warning(f"[{symbol}] Failed applying health_size_multiplier: {e}")
+        return lot
+
+def _apply_dynamic_fractional_scaling(symbol: str, lot: float, active_kelly_fraction: float, info: Any, acc: Any) -> float:
+    """Implements dynamic fractional scaling for small accounts."""
+    if lot < info.volume_min and acc.equity < 10000:
+        half_kelly_lot = lot * (0.5 / active_kelly_fraction)
+        half_kelly_lot = math.floor(half_kelly_lot / info.volume_step) * info.volume_step
+        logger.info(f"[{symbol}] [DYNAMIC SCALING] Unclamped lot {lot:.4f} < {info.volume_min}. Stepping up multiplier from {active_kelly_fraction}x to 0.5x Half-Kelly. New Lot: {half_kelly_lot:.4f}")
+        lot = half_kelly_lot
+        if lot < info.volume_min:
+            logger.warning(f"[{symbol}] CAPITAL_CONSTRAINT_WARNING: Lot still < {info.volume_min} after Half-Kelly step-up. Clamping to {info.volume_min}.")
+            setattr(acc, 'capital_constraint_warning', True)
+            lot = info.volume_min
+    return lot
+
+def calculate_kelly_lot(symbol, conviction, acc=None):
+    info = mt5.symbol_info(symbol)
+    tick = mt5.symbol_info_tick(symbol)
+    if acc is None:
+        acc = get_cached_account_info()
+    if not info or not tick or not acc: return 0.0
+
+    # â”€â”€ v23.1: Micro-Price Baseline â”€â”€
+    bid_vol = getattr(tick, 'bid_volume', 0.0)
+    ask_vol = getattr(tick, 'ask_volume', 0.0)
+    micro_price = calculate_micro_price(tick.bid, tick.ask, bid_vol, ask_vol)
+
+    p = abs(conviction - 0.5) + 0.5
+    q = 1.0 - p
+    f_star = p - (q / 1.5)
+
+    is_crypto = _is_crypto(symbol)
+    active_kelly_fraction = 0.15 if is_crypto else KELLY_FRACTION
+
+    f_final = min(max(0, f_star * active_kelly_fraction), 0.02 if is_crypto else HARD_RISK_CAP)
+    risk_usd = acc.equity * f_final
+
+    # â”€â”€ v25.0: Align Sizing SL with Execution SL (D1 Structural ATR) â”€â”€
+    sl_dist_price, current_atr = _calculate_sl_dist_price(symbol, micro_price, tick)
+
+    # â”€â”€ v26.1: ATR-Adjusted Position Sizing â”€â”€
+    sl_dist_points = sl_dist_price / (info.point + 1e-12)
+    point_val = info.trade_tick_value / (info.trade_tick_size / info.point)
+
+    # Kelly-suggested lot
+    raw_kelly_vol = risk_usd / (sl_dist_points * point_val + 1e-12)
+    kelly_lot = math.floor(raw_kelly_vol / info.volume_step) * info.volume_step
+
+    # ATR-Adjusted lot
+    max_dollar_risk = acc.balance * 0.02
+    atr_raw_vol = max_dollar_risk / (sl_dist_points * point_val + 1e-12)
+    atr_adjusted_lot = math.floor(atr_raw_vol / info.volume_step) * info.volume_step
+
+    lot = min(kelly_lot, atr_adjusted_lot)
+
+    # Directive 2: Target Volatility position sizing scaling
+    lot = _apply_target_vol_scaling(symbol, lot, current_atr, info)
+
+    # --- EDGE DECAY SENTINEL SIZING HOOK (v31.2) ---
+    edge_decay_mult = _get_edge_decay_multiplier(symbol)
+    if edge_decay_mult == 0.0:
+        return 0.0
+    lot = lot * edge_decay_mult
+
+    # Scale lot by health_size_multiplier from dynamic_risk_params.json
+    lot = _apply_health_scaling(symbol, lot, info)
         
     logger.info(f"[{symbol}] DEBUG LOT: Balance={acc.balance:.2f} | MaxRisk=${max_dollar_risk:.2f} | KellyLot={kelly_lot} | AtrLot={atr_adjusted_lot} | FinalLot={lot}")
 
@@ -1431,15 +1467,7 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
     )
 
     # Implement Dynamic Fractional Scaling (The Fix)
-    if lot < info.volume_min and acc.equity < 10000:
-        half_kelly_lot = lot * (0.5 / active_kelly_fraction)
-        half_kelly_lot = math.floor(half_kelly_lot / info.volume_step) * info.volume_step
-        logger.info(f"[{symbol}] [DYNAMIC SCALING] Unclamped lot {lot:.4f} < {info.volume_min}. Stepping up multiplier from {active_kelly_fraction}x to 0.5x Half-Kelly. New Lot: {half_kelly_lot:.4f}")
-        lot = half_kelly_lot
-        if lot < info.volume_min:
-            logger.warning(f"[{symbol}] CAPITAL_CONSTRAINT_WARNING: Lot still < {info.volume_min} after Half-Kelly step-up. Clamping to {info.volume_min}.")
-            setattr(acc, 'capital_constraint_warning', True)
-            lot = info.volume_min
+    lot = _apply_dynamic_fractional_scaling(symbol, lot, active_kelly_fraction, info, acc)
 
     # Directive Omega: Rule 1.1 - Small Account Floor Sizing Veto
     if lot < info.volume_min:
