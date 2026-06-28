@@ -547,8 +547,10 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
         try:
             vpin_file = Path(f"C:/Sentinel_Project/data/vpin_{signal.symbol}.json")
             if vpin_file.exists():
-                with open(vpin_file, "r") as vf:
-                    vpin_val = float(json.load(vf).get("vpin", 0.0))
+                def _read_vpin():
+                    with open(vpin_file, "r") as vf:
+                        return float(json.load(vf).get("vpin", 0.0))
+                vpin_val = await asyncio.to_thread(_read_vpin)
         except Exception:
             pass
             
