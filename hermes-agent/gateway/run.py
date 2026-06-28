@@ -10109,7 +10109,19 @@ class GatewayRunner:
             # empty new_messages slice, causing the gateway to write only a
             # user/assistant pair — losing the compressed summary and tail.
             # Reset to 0 so the gateway writes ALL compressed messages.
-            _effective_history_offset = 0 if _session_was_split else len(agent_history)
+            #
+            # Robustness check: even if session_id didn't change (unlikely), if
+            # agent_history is no longer a prefix of agent_history_after, we
+            # must reset offset to 0 to avoid data loss.
+            _is_prefix = False
+            agent_history_after = result_holder[0].get("messages", []) if result_holder[0] else []
+            if not _session_was_split and len(agent_history_after) >= len(agent_history):
+                _is_prefix = all(
+                    agent_history_after[i].get("role") == agent_history[i].get("role") and
+                    agent_history_after[i].get("content") == agent_history[i].get("content")
+                    for i in range(len(agent_history))
+                )
+            _effective_history_offset = 0 if (_session_was_split or not _is_prefix) else len(agent_history)
 
             # Auto-generate session title after first exchange (non-blocking)
             if final_response and self._session_db:

@@ -49,12 +49,15 @@ class TestFlushAfterCompression:
         return agent
 
     def test_flush_after_compression_with_long_history(self):
-        """The actual bug: conversation_history longer than compressed messages.
+        """Regression test for the long-history flush bug.
 
-        Before the fix, flush_from = max(len(conversation_history), 0) = 200,
-        but messages only has ~30 entries, so messages[200:] is empty.
-        After the fix, conversation_history is cleared to None after compression,
-        so flush_from = max(0, 0) = 0, and ALL compressed messages are written.
+        When compression occurs, the messages list is shortened. If the original
+        long history is passed as conversation_history, flush_from would be
+        too large, skipping the compressed summary and tail.
+
+        The fix implements a robust prefix check: if conversation_history is
+        not a prefix of the result (as is the case after compression), the
+        flush offset is reset to 0.
         """
         from hermes_state import SessionDB
 
@@ -90,10 +93,11 @@ class TestFlushAfterCompression:
                 {"role": "assistant", "content": "new answer"},
             ]
 
-            # THE BUG: passing the original history as conversation_history
-            # causes flush_from = max(200, 0) = 200, skipping everything.
-            # After the fix, conversation_history should be None.
-            agent._flush_messages_to_session_db(compressed_messages, None)
+            # Passing the original history (200 msgs) as conversation_history.
+            # Robustness check in _flush_messages_to_session_db detects that
+            # original_history is NOT a prefix of compressed_messages and
+            # resets flush_from to 0.
+            agent._flush_messages_to_session_db(compressed_messages, original_history)
 
             new_rows = db.get_messages("compressed-session")
             assert len(new_rows) == 5, (
@@ -101,8 +105,8 @@ class TestFlushAfterCompression:
                 f"Compression persistence bug: messages not written to SQLite."
             )
 
-    def test_flush_with_stale_history_loses_messages(self):
-        """Demonstrates the bug condition: stale conversation_history causes data loss."""
+    def test_flush_with_stale_history_now_succeeds(self):
+        """Verify that stale conversation_history does NOT cause data loss."""
         from hermes_state import SessionDB
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -121,16 +125,14 @@ class TestFlushAfterCompression:
                 {"role": "assistant", "content": "continuing..."},
             ]
 
-            # Bug: passing a conversation_history longer than compressed messages
+            # Even if a stale history is passed, the robustness prefix check
+            # should catch it and write all messages.
             stale_history = [{"role": "user", "content": f"msg{i}"} for i in range(100)]
             agent._flush_messages_to_session_db(compressed, stale_history)
 
             rows = db.get_messages("new-session")
-            # With the stale history, flush_from = max(100, 0) = 100
-            # But compressed only has 2 entries → messages[100:] = empty
-            assert len(rows) == 0, (
-                "Expected 0 messages with stale conversation_history "
-                "(this test verifies the bug condition exists)"
+            assert len(rows) == 2, (
+                "Expected 2 messages written despite stale conversation_history."
             )
 
 
@@ -189,16 +191,26 @@ class TestGatewayHistoryOffsetAfterSplit:
             f"Expected all 5 messages with offset=0, got {len(new_messages)}"
         )
 
-    def test_new_messages_empty_with_stale_offset(self):
-        """Demonstrates the bug: stale offset produces empty new_messages."""
-        agent_messages = [
+    def test_new_messages_extracted_despite_stale_offset(self):
+        """Verify the gateway's prefix check handles stale history lengths."""
+        agent_history = [{"role": "user", "content": f"msg{i}"} for i in range(200)]
+        agent_history_after = [
             {"role": "user", "content": "summary"},
             {"role": "assistant", "content": "answer"},
         ]
-        # Bug: offset is the pre-compression history length
-        history_offset = 200
 
-        new_messages = agent_messages[history_offset:] if len(agent_messages) > history_offset else []
-        assert len(new_messages) == 0, (
-            "Expected 0 messages with stale offset=200 (demonstrates the bug)"
+        # Simulate gateway prefix check (mirrors gateway/run.py fix)
+        _session_was_split = False # assume split check passed but history was stale
+        _is_prefix = False
+        if not _session_was_split and len(agent_history_after) >= len(agent_history):
+            _is_prefix = all(
+                agent_history_after[i].get("role") == agent_history[i].get("role") and
+                agent_history_after[i].get("content") == agent_history[i].get("content")
+                for i in range(len(agent_history))
+            )
+        _effective_history_offset = 0 if (_session_was_split or not _is_prefix) else len(agent_history)
+
+        new_messages = agent_history_after[_effective_history_offset:]
+        assert len(new_messages) == 2, (
+            f"Expected 2 messages with robust offset calculation, got {len(new_messages)}"
         )

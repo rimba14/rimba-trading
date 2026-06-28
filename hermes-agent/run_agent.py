@@ -2964,7 +2964,20 @@ class AIAgent:
                 source=self.platform or "cli",
                 model=self.model,
             )
-            start_idx = len(conversation_history) if conversation_history else 0
+
+            # Robustness check: if conversation_history is not a prefix of messages,
+            # it means compression (session split) occurred but the history
+            # reference was not cleared.  In this case, we must flush ALL
+            # messages (from index 0) to ensure the summary is not lost.
+            is_prefix = False
+            if conversation_history and len(messages) >= len(conversation_history):
+                is_prefix = all(
+                    messages[i].get("role") == conversation_history[i].get("role") and
+                    messages[i].get("content") == conversation_history[i].get("content")
+                    for i in range(len(conversation_history))
+                )
+
+            start_idx = len(conversation_history) if is_prefix else 0
             flush_from = max(start_idx, self._last_flushed_db_idx)
             for msg in messages[flush_from:]:
                 role = msg.get("role", "unknown")
