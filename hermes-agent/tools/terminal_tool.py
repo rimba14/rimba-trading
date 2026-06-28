@@ -1330,8 +1330,7 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 
 
 _SHELL_LEVEL_BACKGROUND_RE = re.compile(r"\b(?:nohup|disown|setsid)\b", re.IGNORECASE)
-_INLINE_BACKGROUND_AMP_RE = re.compile(r"\s&\s")
-_TRAILING_BACKGROUND_AMP_RE = re.compile(r"\s&\s*(?:#.*)?$")
+_BACKGROUND_AMP_RE = re.compile(r"(?<![0-9&])&(?![>&0-9])", re.IGNORECASE)
 _LONG_LIVED_FOREGROUND_PATTERNS = (
     re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start|serve|watch)\b", re.IGNORECASE),
     re.compile(r"\bdocker\s+compose\s+up\b", re.IGNORECASE),
@@ -1355,8 +1354,8 @@ def _looks_like_help_or_version_command(command: str) -> bool:
     )
 
 
-def _foreground_background_guidance(command: str) -> str | None:
-    """Suggest background mode when a foreground command looks long-lived.
+def _foreground_background_guidance(command: str, background: bool = False) -> str | None:
+    """Suggest background mode or block shell-level backgrounding hacks.
 
     Prevents workflows that start a server/watch process and then stall before
     follow-up checks or test commands run.
@@ -1365,25 +1364,38 @@ def _foreground_background_guidance(command: str) -> str | None:
         return None
 
     if _SHELL_LEVEL_BACKGROUND_RE.search(command):
+        if background:
+            return (
+                "Background command uses shell-level background wrappers (nohup/disown/setsid). "
+                "These are redundant and break process tracking when background=true is used. "
+                "Remove 'nohup', 'disown', or 'setsid' from the command."
+            )
         return (
             "Foreground command uses shell-level background wrappers (nohup/disown/setsid). "
             "Use terminal(background=true) so Hermes can track the process, then run "
             "readiness checks and tests in separate commands."
         )
 
-    if _INLINE_BACKGROUND_AMP_RE.search(command) or _TRAILING_BACKGROUND_AMP_RE.search(command):
+    if _BACKGROUND_AMP_RE.search(command):
+        if background:
+            return (
+                "Background command uses '&' backgrounding. This is redundant and breaks "
+                "process tracking when background=true is used. Remove '&' from the command."
+            )
         return (
             "Foreground command uses '&' backgrounding. Use terminal(background=true) for long-lived "
             "processes, then run health checks and tests in follow-up terminal calls."
         )
 
-    for pattern in _LONG_LIVED_FOREGROUND_PATTERNS:
-        if pattern.search(command):
-            return (
-                "This foreground command appears to start a long-lived server/watch process. "
-                "Run it with background=true, verify readiness (health endpoint/log signal), "
-                "then execute tests in a separate command."
-            )
+    # Long-lived patterns only apply to foreground commands
+    if not background:
+        for pattern in _LONG_LIVED_FOREGROUND_PATTERNS:
+            if pattern.search(command):
+                return (
+                    "This foreground command appears to start a long-lived server/watch process. "
+                    "Run it with background=true, verify readiness (health endpoint/log signal), "
+                    "then execute tests in a separate command."
+                )
 
     return None
 
@@ -1482,15 +1494,14 @@ def terminal_tool(
 
         # Guardrail: long-lived server/watch commands should run as managed
         # background sessions, not foreground shell hacks.
-        if not background:
-            guidance = _foreground_background_guidance(command)
-            if guidance:
-                return json.dumps({
-                    "output": "",
-                    "exit_code": -1,
-                    "error": guidance,
-                    "status": "error",
-                }, ensure_ascii=False)
+        guidance = _foreground_background_guidance(command, background=background)
+        if guidance:
+            return json.dumps({
+                "output": "",
+                "exit_code": -1,
+                "error": guidance,
+                "status": "error",
+            }, ensure_ascii=False)
 
         # Start cleanup thread
         _start_cleanup_thread()
