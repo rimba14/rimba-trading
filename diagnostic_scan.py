@@ -1,10 +1,7 @@
 import MetaTrader5 as mt5
 import pandas as pd
-import time
-from datetime import datetime
 import gitagent_synthesis as syn
 import gitagent_transformer as trans
-import gitagent_ppo as ppo
 import gitagent_microstructure as micro
 
 symbols = [
