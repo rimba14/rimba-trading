@@ -1,0 +1,9 @@
+{
+  "test_agent": {
+    "is_initialized": true,
+    "training_episodes": null,
+    "version": null,
+    "last_updated": null,
+    "notes": ""
+  }
+}
