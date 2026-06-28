@@ -391,14 +391,13 @@ class TPPlacementEngine:
         symbol = self._normalize_symbol(symbol)
         asset_class = self._classify(symbol)
         sl_distance = abs(entry - sl)
-        sl_distance_pct = sl_distance / entry if entry > 0 else 0.0
 
         # 2. Law 4 — Crypto absolute veto (REPEALED in v36.0)
         if asset_class == AssetClass.CRYPTO:
             return self._handle_crypto_veto(
                 symbol=symbol, entry=entry, sl=sl, proposed_tp=proposed_tp,
                 direction=direction, asset_class=asset_class,
-                sl_distance=sl_distance, sl_distance_pct=sl_distance_pct
+                sl_distance=sl_distance, sl_distance_pct=sl_distance / entry if entry > 0 else 0.0
             )
 
         # 3. Basic geometry checks
@@ -407,16 +406,14 @@ class TPPlacementEngine:
             return self._hard_reject(symbol, entry, sl, proposed_tp, direction, asset_class, geom_error)
 
         # 4. Law 2 — ATR ceiling
-        atr_d1 = self._get_atr(symbol)
+        atr_d1, atr_ceiling_dist, atr_ceiling_price, atr_ceiling_pct = self._calculate_atr_ceiling_metrics(
+            symbol, entry, direction
+        )
         if atr_d1 is None:
             return self._hard_reject(
                 symbol, entry, sl, proposed_tp, direction, asset_class,
                 "D1 ATR(14) unavailable or stale — DEGRADED DATA VETO. Entry blocked per DIRECTIVE OMEGA."
             )
-
-        atr_ceiling_dist  = atr_d1 * ATR_CEILING_MULTIPLIER
-        atr_ceiling_price = (entry + atr_ceiling_dist) if direction == 1 else (entry - atr_ceiling_dist)
-        atr_ceiling_pct   = atr_ceiling_dist / entry
 
         # 5. Law 3 — Asset class % cap
         asset_class_cap_pct, asset_class_cap_price = self._calculate_asset_class_cap(entry, direction, asset_class)
@@ -433,39 +430,23 @@ class TPPlacementEngine:
 
         tp_distance     = abs(chosen_tp - entry)
         tp_distance_pct = tp_distance / entry
-        rr_ratio        = tp_distance / sl_distance
+        rr_ratio        = tp_distance / sl_distance if sl_distance > 0 else 0.0
+
+        # Result context for builder
+        res_ctx = {
+            "symbol": symbol, "entry": entry, "sl": sl, "proposed_tp": proposed_tp,
+            "direction": direction, "asset_class": asset_class, "atr_d1": atr_d1,
+            "atr_ceiling_price": atr_ceiling_price, "atr_ceiling_dist": atr_ceiling_dist,
+            "atr_ceiling_pct": atr_ceiling_pct, "asset_class_cap_pct": asset_class_cap_pct,
+            "asset_class_cap_price": asset_class_cap_price, "binding_ceiling": binding_ceiling,
+            "binding_label": binding_label, "structural_level": structural_level,
+            "rr_ratio": rr_ratio, "tp_distance": tp_distance, "tp_distance_pct": tp_distance_pct,
+        }
 
         # 8. Law 5 — Minimum R:R gate
         if rr_ratio < MIN_RR_RATIO:
             return self._handle_min_rr_violation(
-                TPValidationResult(
-                    is_valid=False,
-                    proposed_tp=proposed_tp,
-                    final_tp=None,
-                    adjusted=False,
-                    direction=direction,
-                    asset_class=asset_class,
-                    symbol=symbol,
-                    entry=entry,
-                    sl=sl,
-                    sl_distance=sl_distance,
-                    sl_distance_pct=sl_distance_pct,
-                    tp_distance=tp_distance,
-                    tp_distance_pct=tp_distance_pct,
-                    rr_ratio=rr_ratio,
-                    atr_d1=atr_d1,
-                    atr_ceiling_price=atr_ceiling_price,
-                    atr_ceiling_dist=atr_ceiling_dist,
-                    atr_ceiling_pct=atr_ceiling_pct,
-                    asset_class_cap_pct=asset_class_cap_pct,
-                    asset_class_cap_price=asset_class_cap_price,
-                    binding_ceiling_price=binding_ceiling,
-                    binding_ceiling_label=binding_label,
-                    structural_level=structural_level,
-                    time_stop_days=ASSET_CLASS_TIME_STOP[asset_class],
-                    rejection_reason=None,
-                    warnings=[],
-                )
+                self._build_tp_validation_result(is_valid=False, final_tp=None, **res_ctx)
             )
 
         adjusted = (abs(chosen_tp - proposed_tp) > 1e-8)
@@ -473,33 +454,8 @@ class TPPlacementEngine:
             proposed_tp, chosen_tp, tp_distance_pct, rr_ratio, binding_label, binding_ceiling, asset_class_cap_pct
         )
 
-        return TPValidationResult(
-            is_valid=True,
-            proposed_tp=proposed_tp,
-            final_tp=chosen_tp,
-            adjusted=adjusted,
-            direction=direction,
-            asset_class=asset_class,
-            symbol=symbol,
-            entry=entry,
-            sl=sl,
-            sl_distance=sl_distance,
-            sl_distance_pct=sl_distance_pct,
-            tp_distance=tp_distance,
-            tp_distance_pct=tp_distance_pct,
-            rr_ratio=rr_ratio,
-            atr_d1=atr_d1,
-            atr_ceiling_price=atr_ceiling_price,
-            atr_ceiling_dist=atr_ceiling_dist,
-            atr_ceiling_pct=atr_ceiling_pct,
-            asset_class_cap_pct=asset_class_cap_pct,
-            asset_class_cap_price=asset_class_cap_price,
-            binding_ceiling_price=binding_ceiling,
-            binding_ceiling_label=binding_label,
-            structural_level=structural_level,
-            time_stop_days=ASSET_CLASS_TIME_STOP[asset_class],
-            rejection_reason=None,
-            warnings=warnings,
+        return self._build_tp_validation_result(
+            is_valid=True, final_tp=chosen_tp, adjusted=adjusted, warnings=warnings, **res_ctx
         )
 
     def audit_open_position(
@@ -527,6 +483,81 @@ class TPPlacementEngine:
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    def _calculate_atr_ceiling_metrics(
+        self, symbol: str, entry: float, direction: int
+    ) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+        """
+        Calculates Law 2 ATR ceiling metrics.
+        Returns (atr_d1, atr_ceiling_dist, atr_ceiling_price, atr_ceiling_pct).
+        """
+        atr_d1 = self._get_atr(symbol)
+        if atr_d1 is None:
+            return None, None, None, None
+
+        atr_ceiling_dist = atr_d1 * ATR_CEILING_MULTIPLIER
+        atr_ceiling_price = (entry + atr_ceiling_dist) if direction == 1 else (entry - atr_ceiling_dist)
+        atr_ceiling_pct = atr_ceiling_dist / entry
+        return atr_d1, atr_ceiling_dist, atr_ceiling_price, atr_ceiling_pct
+
+    def _build_tp_validation_result(
+        self,
+        is_valid: bool,
+        symbol: str,
+        entry: float,
+        sl: float,
+        proposed_tp: float,
+        final_tp: Optional[float],
+        direction: int,
+        asset_class: AssetClass,
+        atr_d1: Optional[float],
+        atr_ceiling_price: Optional[float],
+        atr_ceiling_dist: Optional[float],
+        atr_ceiling_pct: Optional[float],
+        asset_class_cap_pct: Optional[float],
+        asset_class_cap_price: Optional[float],
+        binding_ceiling: Optional[float],
+        binding_label: Optional[str],
+        structural_level: Optional[StructuralLevel],
+        rr_ratio: float,
+        tp_distance: float,
+        tp_distance_pct: float,
+        adjusted: bool = False,
+        rejection_reason: Optional[str] = None,
+        warnings: List[str] = None,
+    ) -> TPValidationResult:
+        """Centralized TPValidationResult builder."""
+        sl_distance = abs(entry - sl)
+        sl_distance_pct = sl_distance / entry if entry > 0 else 0.0
+
+        return TPValidationResult(
+            is_valid=is_valid,
+            proposed_tp=proposed_tp,
+            final_tp=final_tp,
+            adjusted=adjusted,
+            direction=direction,
+            asset_class=asset_class,
+            symbol=symbol,
+            entry=entry,
+            sl=sl,
+            sl_distance=sl_distance,
+            sl_distance_pct=sl_distance_pct,
+            tp_distance=tp_distance,
+            tp_distance_pct=tp_distance_pct,
+            rr_ratio=rr_ratio,
+            atr_d1=atr_d1,
+            atr_ceiling_price=atr_ceiling_price,
+            atr_ceiling_dist=atr_ceiling_dist,
+            atr_ceiling_pct=atr_ceiling_pct,
+            asset_class_cap_pct=asset_class_cap_pct,
+            asset_class_cap_price=asset_class_cap_price,
+            binding_ceiling_price=binding_ceiling,
+            binding_ceiling_label=binding_label,
+            structural_level=structural_level,
+            time_stop_days=ASSET_CLASS_TIME_STOP[asset_class],
+            rejection_reason=rejection_reason,
+            warnings=warnings or [],
+        )
 
     def _normalize_symbol(self, symbol: str) -> str:
         return symbol.upper().replace(".", "").replace("_", "").replace(" ", "")
