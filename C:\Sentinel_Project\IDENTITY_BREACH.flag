@@ -1,0 +1,3 @@
+IDENTITY BREACH: Ticket #<Mock name='mock.order_send().order' id='140433564989440'> was executed with legacy/rogue comment 'SENTINEL_29.0_MO_TFH4_P0.80'.
+Expected active signature: 'SENTINEL_v29.0_IRONCLAD_CADES'.
+Time of breach: 2026-06-28 20:13:58
