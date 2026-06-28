@@ -46,7 +46,9 @@ def describe_table(table_name: str) -> list[dict[str, Any]]:
     """Describe columns for a SQLite table."""
     safe_table_name = _validate_table_name(table_name)
     with _connect() as conn:
-        rows = conn.execute(f"PRAGMA table_info({safe_table_name})").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM pragma_table_info(?)", (safe_table_name,)
+        ).fetchall()
     return [
         {
             "cid": row[0],
