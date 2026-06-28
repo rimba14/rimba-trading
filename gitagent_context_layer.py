@@ -9,12 +9,6 @@ from gitagent_kronos_adapter import get_kronos_forecast
 from gitagent_vision_audit import VisionPatternAgent
 
 try:
-    import google.genai  # noqa: F401
-    HAS_GEMINI = True
-except ImportError:
-    HAS_GEMINI = False
-
-try:
     import groq  # noqa: F401
     HAS_GROQ_SDK = True
 except ImportError:
