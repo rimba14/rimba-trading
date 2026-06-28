@@ -448,14 +448,13 @@ def _resolve_tirith_path(configured_path: str) -> str:
         return hermes_bin
 
     # Local checks failed.  If a previous install attempt already failed,
-    # skip the network retry — UNLESS the failure was "cosign_missing" and
-    # cosign is now available (retryable cause resolved in-process).
+    # skip the network retry — UNLESS the failure marker has expired or
+    # a retryable cause (like cosign_missing) is resolved.
     if install_failed:
-        if _install_failure_reason == "cosign_missing" and shutil.which("cosign"):
-            # Retryable cause resolved — clear sentinel and fall through to retry
+        if not _is_install_failed_on_disk():
+            # Retryable cause resolved or marker expired — clear sentinel and fall through
             _resolved_path = None
             _install_failure_reason = ""
-            _clear_install_failed()
             install_failed = False
         else:
             return expanded
@@ -575,10 +574,9 @@ def ensure_installed(*, log_failures: bool = True):
 
     # If previously failed in-memory, check if the cause is now resolved
     if _resolved_path is _INSTALL_FAILED:
-        if _install_failure_reason == "cosign_missing" and shutil.which("cosign"):
+        if not _is_install_failed_on_disk():
             _resolved_path = None
             _install_failure_reason = ""
-            _clear_install_failed()
         else:
             return None
 

@@ -339,7 +339,7 @@ class TestEnsureInstalled:
 
 class TestFailedDownloadCaching:
     @patch("tools.tirith_security._mark_install_failed")
-    @patch("tools.tirith_security._is_install_failed_on_disk", return_value=False)
+    @patch("tools.tirith_security._is_install_failed_on_disk", return_value=True)
     @patch("tools.tirith_security._install_tirith", return_value=(None, "download_failed"))
     @patch("tools.tirith_security.shutil.which", return_value=None)
     def test_failed_install_cached_no_retry(self, mock_which, mock_install,
@@ -361,7 +361,7 @@ class TestFailedDownloadCaching:
         _tirith_mod._resolved_path = None
 
     @patch("tools.tirith_security._mark_install_failed")
-    @patch("tools.tirith_security._is_install_failed_on_disk", return_value=False)
+    @patch("tools.tirith_security._is_install_failed_on_disk", return_value=True)
     @patch("tools.tirith_security._install_tirith", return_value=(None, "download_failed"))
     @patch("tools.tirith_security.shutil.which", return_value=None)
     @patch("tools.tirith_security.subprocess.run")
@@ -856,6 +856,7 @@ class TestDiskFailureMarker:
 
         with patch("tools.tirith_security.shutil.which", return_value=None), \
              patch("tools.tirith_security._hermes_bin_dir", return_value="/nonexistent"), \
+             patch("tools.tirith_security._is_install_failed_on_disk", return_value=True), \
              patch("tools.tirith_security._install_tirith") as mock_install:
             result = _resolve_tirith_path("tirith")
             assert result == "tirith"  # fallback to configured path
@@ -912,6 +913,7 @@ class TestDiskFailureMarker:
 
         with patch("tools.tirith_security.shutil.which", return_value=None), \
              patch("tools.tirith_security._hermes_bin_dir", return_value="/nonexistent"), \
+             patch("tools.tirith_security._is_install_failed_on_disk", return_value=True), \
              patch("tools.tirith_security._install_tirith") as mock_install:
             result = _resolve_tirith_path("tirith")
             assert result == "tirith"  # fallback
@@ -927,6 +929,7 @@ class TestDiskFailureMarker:
 
         with patch("tools.tirith_security.shutil.which", return_value=None), \
              patch("tools.tirith_security._hermes_bin_dir", return_value="/nonexistent"), \
+             patch("tools.tirith_security._is_install_failed_on_disk", return_value=True), \
              patch("tools.tirith_security._install_tirith") as mock_install:
             result = _resolve_tirith_path("tirith")
             assert result == "tirith"  # fallback
