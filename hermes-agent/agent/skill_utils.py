@@ -32,15 +32,13 @@ _yaml_load_fn = None
 
 
 def yaml_load(content: str):
-    """Parse YAML with lazy import and CSafeLoader preference."""
+    """Parse YAML with lazy import and safe_load."""
     global _yaml_load_fn
     if _yaml_load_fn is None:
         import yaml
 
-        loader = getattr(yaml, "CSafeLoader", None) or yaml.SafeLoader
-
         def _load(value: str):
-            return yaml.load(value, Loader=loader)
+            return yaml.safe_load(value)
 
         _yaml_load_fn = _load
     return _yaml_load_fn(content)
@@ -52,7 +50,7 @@ def yaml_load(content: str):
 def parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
     """Parse YAML frontmatter from a markdown string.
 
-    Uses yaml with CSafeLoader for full YAML support (nested metadata, lists)
+    Uses yaml with safe_load for full YAML support (nested metadata, lists)
     with a fallback to simple key:value splitting for robustness.
 
     Returns:
