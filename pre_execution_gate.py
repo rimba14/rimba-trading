@@ -68,6 +68,22 @@ class GateResult:
     status: str
     message: str
 
+@dataclass
+class GateContext:
+    symbol: str
+    direction: str
+    asset_class: str
+    regime: str
+    ticket_ref: str
+    kelly_lots: float
+    entry_price: float
+    sl_distance: float
+    tp_distance: float
+    risk_usd: float
+    equity: float
+    current_heat_usd: float
+    embargo_registry: dict
+
 def _get_cluster(symbol: str) -> str:
     s = symbol.upper()
     crypto_keys = {"BTC", "ETH", "SOL", "AVAX", "LINK", "LTC", "BCH", "XRP", "ADA", "DOT", "MATIC", "DOGE", "UNI", "ATOM", "TRX"}
@@ -331,23 +347,8 @@ def gate9_naked_executions(sl_distance: float, tp_distance: float) -> GateResult
         )
     return GateResult(gate="GATE-9", status=ALLOW, message="Passed zero naked executions check.")
 
-def run_all_gates(
-    symbol: str,
-    direction: str,
-    asset_class: str,
-    regime: str,
-    ticket_ref: str,
-    kelly_lots: float,
-    entry_price: float,
-    sl_distance: float,
-    tp_distance: float,
-    risk_usd: float,
-    equity: float,
-    current_heat_usd: float,
-    embargo_registry: dict
-) -> PreExecutionVerdict:
-
-    # SRE Edge Decay Sentinel Hard Breach Veto check (v31.2)
+def _check_edge_decay_veto(ctx: GateContext):
+    """SRE Edge Decay Sentinel Hard Breach Veto check (v31.2)."""
     state_file = "oracle_cache/edge_decay_state.json"
     try:
         import os, json
@@ -366,65 +367,99 @@ def run_all_gates(
             
             if is_breached:
                 setup_params = {
-                    "symbol": symbol,
-                    "direction": direction,
-                    "asset_class": asset_class,
-                    "regime": regime,
-                    "ticket_ref": ticket_ref,
-                    "kelly_lots": kelly_lots,
-                    "entry_price": entry_price,
-                    "sl_distance": sl_distance,
-                    "tp_distance": tp_distance,
-                    "risk_usd": risk_usd,
-                    "equity": equity
+                    "symbol": ctx.symbol,
+                    "direction": ctx.direction,
+                    "asset_class": ctx.asset_class,
+                    "regime": ctx.regime,
+                    "ticket_ref": ctx.ticket_ref,
+                    "kelly_lots": ctx.kelly_lots,
+                    "entry_price": ctx.entry_price,
+                    "sl_distance": ctx.sl_distance,
+                    "tp_distance": ctx.tp_distance,
+                    "risk_usd": ctx.risk_usd,
+                    "equity": ctx.equity
                 }
-                logger.critical(f"[DECAY_GUARD_VETO] Blocked execution for {symbol} due to HARD_BREACH on {breached_strategy}. Params: {setup_params}")
+                logger.critical(f"[DECAY_GUARD_VETO] Blocked execution for {ctx.symbol} due to HARD_BREACH on {breached_strategy}. Params: {setup_params}")
                 
                 breach_log = {
                     "timestamp": datetime.now(timezone.utc).isoformat() if hasattr(datetime, 'now') else str(time.time()),
-                    "symbol": symbol,
+                    "symbol": ctx.symbol,
                     "strategy": breached_strategy,
                     "params": setup_params
                 }
                 with open("pending_diagnostics/decay_breach.json", "w", encoding="utf-8") as bh:
                     json.dump(breach_log, bh, indent=4)
                 
-                raise DecayGuardVetoException(f"[DECAY_GUARD_VETO] Blocked execution for {symbol} due to HARD_BREACH on {breached_strategy}")
+                raise DecayGuardVetoException(f"[DECAY_GUARD_VETO] Blocked execution for {ctx.symbol} due to HARD_BREACH on {breached_strategy}")
     except DecayGuardVetoException:
         raise
     except Exception as e:
         logger.warning(f"[DECAY_SRE_WARN] Pre-execution gate telemetry check skipped or failed: {e}")
 
+def _verify_parameter_integrity(ctx: GateContext):
+    """Enforce strict parameter type-safety and dimension checking."""
+    try:
+        PriceUnit(ctx.entry_price)
+        PriceDistance(ctx.sl_distance, ctx.entry_price)
+        PriceDistance(ctx.tp_distance, ctx.entry_price)
+        LotVolume(ctx.kelly_lots)
+    except (TypeError, ValueError) as type_err:
+        logger.error(f"Type-Safety Gate Violation for {ctx.symbol}: {type_err}")
+        raise
+
+def run_all_gates(
+    symbol: str,
+    direction: str,
+    asset_class: str,
+    regime: str,
+    ticket_ref: str,
+    kelly_lots: float,
+    entry_price: float,
+    sl_distance: float,
+    tp_distance: float,
+    risk_usd: float,
+    equity: float,
+    current_heat_usd: float,
+    embargo_registry: dict
+) -> PreExecutionVerdict:
+
+    ctx = GateContext(
+        symbol=symbol, direction=direction, asset_class=asset_class, regime=regime,
+        ticket_ref=ticket_ref, kelly_lots=kelly_lots, entry_price=entry_price,
+        sl_distance=sl_distance, tp_distance=tp_distance, risk_usd=risk_usd,
+        equity=equity, current_heat_usd=current_heat_usd,
+        embargo_registry=embargo_registry
+    )
+
+    # 1. SRE Decay Veto Check
+    _check_edge_decay_veto(ctx)
+
     # Helper to return rejection
     def reject(gate_res: GateResult) -> PreExecutionVerdict:
-        return PreExecutionVerdict(approved=False, _summary=f"BLOCK [{ticket_ref}]: Gate {gate_res.gate} Failed: {gate_res.message}")
+        return PreExecutionVerdict(approved=False, _summary=f"BLOCK [{ctx.ticket_ref}]: Gate {gate_res.gate} Failed: {gate_res.message}")
 
-    # GATE-0: Cross-Asset Correlation Cluster Limiter
-    gate0_res = gate0_correlation_cluster_limit(symbol, direction)
+    # 2. Parameter Integrity Verification
+    try:
+        _verify_parameter_integrity(ctx)
+    except (TypeError, ValueError) as type_err:
+        return PreExecutionVerdict(approved=False, _summary=f"BLOCK [{ctx.ticket_ref}]: Type-Safety Violation: {type_err}")
+
+    # 3. Correlation Cluster Gate (v30.98)
+    gate0_res = gate0_correlation_cluster_limit(ctx.symbol, ctx.direction)
     if gate0_res.status == BLOCK:
         return reject(gate0_res)
 
-    # Enforce strict parameter type-safety and dimension checking
-    try:
-        PriceUnit(entry_price)
-        PriceDistance(sl_distance, entry_price)
-        PriceDistance(tp_distance, entry_price)
-        LotVolume(kelly_lots)
-    except (TypeError, ValueError) as type_err:
-        logger.error(f"Type-Safety Gate Violation for {symbol}: {type_err}")
-        return PreExecutionVerdict(approved=False, _summary=f"BLOCK [{ticket_ref}]: Type-Safety Violation: {type_err}")
-
-    # List of gates to run
+    # 4. Sequential Gating Pipeline
     gates = [
-        lambda: gate1_ecn_conflict(symbol, kelly_lots, equity),
-        lambda: gate2_leverage_wall(symbol, kelly_lots, entry_price, equity),
-        lambda: gate3_rr_ratio(sl_distance, tp_distance, regime),
-        lambda: gate4_contamination_check(symbol),
-        lambda: gate5_risk_cap_and_atr_floor(symbol, direction, entry_price, sl_distance, risk_usd, equity),
-        lambda: gate6_portfolio_heat(risk_usd, current_heat_usd, equity),
-        lambda: gate7_weekend_blackout(asset_class),
-        lambda: gate8_amnesia_lock(symbol, embargo_registry),
-        lambda: gate9_naked_executions(sl_distance, tp_distance)
+        lambda: gate1_ecn_conflict(ctx.symbol, ctx.kelly_lots, ctx.equity),
+        lambda: gate2_leverage_wall(ctx.symbol, ctx.kelly_lots, ctx.entry_price, ctx.equity),
+        lambda: gate3_rr_ratio(ctx.sl_distance, ctx.tp_distance, ctx.regime),
+        lambda: gate4_contamination_check(ctx.symbol),
+        lambda: gate5_risk_cap_and_atr_floor(ctx.symbol, ctx.direction, ctx.entry_price, ctx.sl_distance, ctx.risk_usd, ctx.equity),
+        lambda: gate6_portfolio_heat(ctx.risk_usd, ctx.current_heat_usd, ctx.equity),
+        lambda: gate7_weekend_blackout(ctx.asset_class),
+        lambda: gate8_amnesia_lock(ctx.symbol, ctx.embargo_registry),
+        lambda: gate9_naked_executions(ctx.sl_distance, ctx.tp_distance)
     ]
 
     for gate_func in gates:
@@ -432,4 +467,4 @@ def run_all_gates(
         if res.status == BLOCK:
             return reject(res)
 
-    return PreExecutionVerdict(approved=True, _summary="All 8 gates passed.")
+    return PreExecutionVerdict(approved=True, _summary="All 9 gates passed.")
