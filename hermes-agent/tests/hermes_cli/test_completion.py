@@ -187,7 +187,8 @@ class TestSubcommandDrift:
         from hermes_cli.main import _coalesce_session_name_args
 
         source = inspect.getsource(_coalesce_session_name_args)
-        match = re.search(r'_SUBCOMMANDS\s*=\s*\{([^}]+)\}', source, re.DOTALL)
+        # Match the fallback block or the subcommands if provided block
+        match = re.search(r'else\s*\{([^}]+)\}', source, re.DOTALL)
         assert match, "_SUBCOMMANDS block not found in _coalesce_session_name_args()"
         defined = set(re.findall(r'"(\w+)"', match.group(1)))
 
@@ -195,7 +196,7 @@ class TestSubcommandDrift:
             "chat", "model", "gateway", "setup", "login", "logout", "auth",
             "status", "cron", "config", "sessions", "version", "update",
             "uninstall", "profile", "skills", "tools", "mcp", "plugins",
-            "acp", "claw", "honcho", "completion", "logs",
+            "acp", "claw", "honcho", "completion", "logs", "hooks",
         }
         missing = required - defined
         assert not missing, f"Missing from _SUBCOMMANDS: {missing}"

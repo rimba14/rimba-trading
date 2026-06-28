@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 """
 Hermes CLI - Main entry point.
 
@@ -6075,7 +6077,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             sys.exit(1)
 
 
-def _coalesce_session_name_args(argv: list) -> list:
+def _coalesce_session_name_args(argv: list, subcommands: set | None = None) -> list:
     """Join unquoted multi-word session names after -c/--continue and -r/--resume.
 
     When a user types ``hermes -c Pokemon Agent Dev`` without quoting the
@@ -6086,7 +6088,7 @@ def _coalesce_session_name_args(argv: list) -> list:
     Tokens are collected after the flag until we hit another flag (``-*``)
     or a known top-level subcommand.
     """
-    _SUBCOMMANDS = {
+    _SUBCOMMANDS = subcommands if subcommands else {
         "chat",
         "model",
         "gateway",
@@ -6122,6 +6124,7 @@ def _coalesce_session_name_args(argv: list) -> list:
         "import",
         "completion",
         "logs",
+        "hooks",
     }
     _SESSION_FLAGS = {"-c", "--continue", "-r", "--resume"}
 
@@ -8691,8 +8694,6 @@ Examples:
         # and raises OSError on failure (which propagates as a traceback).
         sys.exit(1)
 
-    _processed_argv = _coalesce_session_name_args(sys.argv[1:])
-
     # ── Defensive subparser routing (bpo-9338 workaround) ───────────
     # On some Python versions (notably <3.11), argparse fails to route
     # subcommand tokens when the parent parser has nargs='?' optional
@@ -8708,6 +8709,8 @@ Examples:
     _known_cmds = (
         set(subparsers.choices.keys()) if hasattr(subparsers, "choices") else set()
     )
+
+    _processed_argv = _coalesce_session_name_args(sys.argv[1:], subcommands=_known_cmds)
     _has_cmd_token = any(
         t in _known_cmds for t in _processed_argv if not t.startswith("-")
     )
