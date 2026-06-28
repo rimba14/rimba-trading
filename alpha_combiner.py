@@ -120,11 +120,11 @@ class AlphaCombiner:
         
         model_divergence = max(vals) - min(vals)
         if tighten:
-            threshold = 0.40
+            threshold = 0.15
         else:
-            threshold = 0.40
+            threshold = 0.30
             if blended_p > 0.85 or blended_p < 0.15:
-                threshold = 0.50
+                threshold = 0.40
             
         is_consensus = model_divergence <= threshold
         logger.info(f"[CONSENSUS_GATE] Divergence={model_divergence:.4f} (Threshold={threshold}, Tightened={tighten}) | Blended P={blended_p:.4f} | Pass={is_consensus}")
