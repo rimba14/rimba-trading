@@ -527,6 +527,35 @@ class TrajectoryCompressor:
         
         return protected, compressible_start, compressible_end
     
+    def _align_boundary_forward(self, trajectory: List[Dict[str, str]], idx: int) -> int:
+        """Push a compress-start boundary forward past any orphan tool results."""
+        while idx < len(trajectory) and trajectory[idx].get("from") == "tool":
+            idx += 1
+        return idx
+
+    def _align_boundary_backward(self, trajectory: List[Dict[str, str]], idx: int) -> int:
+        """Pull a compress-end boundary backward to avoid splitting a tool group."""
+        if idx <= 0 or idx >= len(trajectory):
+            return idx
+
+        # Case 1: Boundary is exactly between a GPT call and its first tool result.
+        # summary: [..., human, gpt] | tail: [tool, ...]
+        # GPT would be compressed but its tools would be raw.
+        if trajectory[idx - 1].get("from") == "gpt" and trajectory[idx].get("from") == "tool":
+            return idx - 1
+
+        # Case 2: Boundary is in the middle of tool results or right after the last tool result.
+        # summary: [..., gpt, tool, tool] | tail: [tool, ...]
+        if trajectory[idx - 1].get("from") == "tool":
+            check = idx - 1
+            while check >= 0 and trajectory[check].get("from") == "tool":
+                check -= 1
+            # If we landed on the parent GPT message, pull boundary before it
+            if check >= 0 and trajectory[check].get("from") == "gpt":
+                return check
+
+        return idx
+
     def _extract_turn_content_for_summary(self, trajectory: List[Dict[str, str]], start: int, end: int) -> str:
         """
         Extract content from turns to be summarized.
@@ -746,7 +775,10 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         
         # Find protected regions
         protected, compress_start, compress_end = self._find_protected_indices(trajectory)
-        
+
+        # Align compress_start forward to avoid starting mid-tool-group
+        compress_start = self._align_boundary_forward(trajectory, compress_start)
+
         # Check if there's anything to compress
         if compress_start >= compress_end:
             # Nothing to compress, return as-is
@@ -754,33 +786,53 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
             metrics.compressed_turns = len(trajectory)
             metrics.still_over_limit = total_tokens > self.config.target_max_tokens
             return trajectory, metrics
-        
+
         # Calculate how much we need to save
         tokens_to_save = total_tokens - self.config.target_max_tokens
-        
+
         # We'll replace N turns with 1 summary turn
         # Net savings = (sum of N turns' tokens) - summary_target_tokens
         # We need: net_savings >= tokens_to_save
         # So: sum of turns >= tokens_to_save + summary_target_tokens
         target_tokens_to_compress = tokens_to_save + self.config.summary_target_tokens
-        
+
         # Accumulate turns from compress_start until we have enough savings
         accumulated_tokens = 0
         compress_until = compress_start
-        
+
         for i in range(compress_start, compress_end):
             accumulated_tokens += turn_tokens[i]
             compress_until = i + 1  # Exclusive end
-            
+
             # Check if we have enough savings
             if accumulated_tokens >= target_tokens_to_compress:
                 break
-        
+
+        # Align compress_until backward to avoid splitting a tool group
+        compress_until = self._align_boundary_backward(trajectory, compress_until)
+
+        # If alignment pulled us back before or to the start, check if we can skip
+        if compress_until <= compress_start:
+            if total_tokens > self.config.target_max_tokens:
+                # If we're still over limit, we must compress something.
+                # Find the next available boundary past this tool group.
+                compress_until = self._align_boundary_forward(trajectory, compress_start + 1)
+                # If even that fails (shouldn't), use the original compress_end
+                if compress_until > compress_end:
+                    compress_until = compress_end
+            else:
+                metrics.compressed_tokens = total_tokens
+                metrics.compressed_turns = len(trajectory)
+                return trajectory, metrics
+
         # If we still don't have enough savings, compress the entire compressible region
         if accumulated_tokens < target_tokens_to_compress and compress_until < compress_end:
-            compress_until = compress_end
-            accumulated_tokens = sum(turn_tokens[compress_start:compress_end])
-        
+            # Re-check alignment after extending to compress_end
+            compress_until = self._align_boundary_backward(trajectory, compress_end)
+            if compress_until <= compress_start:
+                compress_until = compress_end
+            accumulated_tokens = sum(turn_tokens[compress_start:compress_until])
+
         # Record compression region
         metrics.turns_compressed_start_idx = compress_start
         metrics.turns_compressed_end_idx = compress_until
@@ -853,33 +905,56 @@ Write only the summary, starting with "[CONTEXT SUMMARY]:" prefix."""
         
         # Find protected regions
         protected, compress_start, compress_end = self._find_protected_indices(trajectory)
-        
+
+        # Align compress_start forward to avoid starting mid-tool-group
+        compress_start = self._align_boundary_forward(trajectory, compress_start)
+
         # Check if there's anything to compress
         if compress_start >= compress_end:
             metrics.compressed_tokens = total_tokens
             metrics.compressed_turns = len(trajectory)
             metrics.still_over_limit = total_tokens > self.config.target_max_tokens
             return trajectory, metrics
-        
+
         # Calculate how much we need to save
         tokens_to_save = total_tokens - self.config.target_max_tokens
         target_tokens_to_compress = tokens_to_save + self.config.summary_target_tokens
-        
+
         # Accumulate turns from compress_start until we have enough savings
         accumulated_tokens = 0
         compress_until = compress_start
-        
+
         for i in range(compress_start, compress_end):
             accumulated_tokens += turn_tokens[i]
             compress_until = i + 1
             if accumulated_tokens >= target_tokens_to_compress:
                 break
-        
+
+        # Align compress_until backward to avoid splitting a tool group
+        compress_until = self._align_boundary_backward(trajectory, compress_until)
+
+        # If alignment pulled us back before or to the start, check if we can skip
+        if compress_until <= compress_start:
+            if total_tokens > self.config.target_max_tokens:
+                # If we're still over limit, we must compress something.
+                # Find the next available boundary past this tool group.
+                compress_until = self._align_boundary_forward(trajectory, compress_start + 1)
+                # If even that fails (shouldn't), use the original compress_end
+                if compress_until > compress_end:
+                    compress_until = compress_end
+            else:
+                metrics.compressed_tokens = total_tokens
+                metrics.compressed_turns = len(trajectory)
+                return trajectory, metrics
+
         # If we still don't have enough savings, compress the entire compressible region
         if accumulated_tokens < target_tokens_to_compress and compress_until < compress_end:
-            compress_until = compress_end
-            accumulated_tokens = sum(turn_tokens[compress_start:compress_end])
-        
+            # Re-check alignment after extending to compress_end
+            compress_until = self._align_boundary_backward(trajectory, compress_end)
+            if compress_until <= compress_start:
+                compress_until = compress_end
+            accumulated_tokens = sum(turn_tokens[compress_start:compress_until])
+
         # Record compression region
         metrics.turns_compressed_start_idx = compress_start
         metrics.turns_compressed_end_idx = compress_until

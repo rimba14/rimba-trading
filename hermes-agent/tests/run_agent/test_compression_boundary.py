@@ -165,7 +165,7 @@ class TestCompressionToolResultPreservation:
             {"role": "assistant", "content": "Here is the summary..."},   # 13
             {"role": "user", "content": "Thanks"},                        # 14
         ]
-        # 15 messages. compress_end = 15 - 4 = 11 (before fix: splits tool group)
+        # 15 messages. compress_end = 15 - 4 = 11 (Fixed: aligns to avoid splitting tool group)
 
         fake_summary = "[Summary of earlier conversation]"
         with patch.object(comp, "_generate_summary", return_value=fake_summary):
