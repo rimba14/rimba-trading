@@ -10445,6 +10445,8 @@ class HermesCLI:
                             x=renderer._cursor_pos.x,
                             y=renderer._cursor_pos.y + extra,
                         )
+                        if renderer._last_screen:
+                            renderer._last_screen.height += extra
             except Exception:
                 pass  # never break resize handling
             _original_on_resize()
