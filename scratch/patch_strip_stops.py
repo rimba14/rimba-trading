@@ -1,15 +1,22 @@
-file_path = r"C:\Sentinel_Project\fastapi_sniper.py"
-with open(file_path, "r", encoding="utf-8") as f:
-    content = f.read()
+import asyncio
 
-bad_code = """@app.post("/strip_stops")
+async def main():
+    file_path = r"C:\Sentinel_Project\fastapi_sniper.py"
+
+    def read_content():
+        with open(file_path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    content = await asyncio.to_thread(read_content)
+
+    bad_code = """@app.post("/strip_stops")
 async def strip_stops(payload: dict):
     ticket = payload["ticket"]
     mt5.order_modify(ticket, sl=0.0, tp=0.0)
     logger.warning(f"PHYSICAL STOPS STRIPPED: ticket {ticket}")
     return {"status": "stripped", "ticket": ticket}"""
 
-good_code = """@app.post("/strip_stops")
+    good_code = """@app.post("/strip_stops")
 async def strip_stops(payload: dict):
     ticket = payload["ticket"]
     
@@ -35,9 +42,15 @@ async def strip_stops(payload: dict):
         
     return {"status": "stripped", "ticket": ticket}"""
 
-if bad_code in content:
-    content = content.replace(bad_code, good_code)
+    if bad_code in content:
+        content = content.replace(bad_code, good_code)
 
-with open(file_path, "w", encoding="utf-8") as f:
-    f.write(content)
-print("Patched strip_stops endpoint in fastapi_sniper.py.")
+    def write_content(text):
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    await asyncio.to_thread(write_content, content)
+    print("Patched strip_stops endpoint in fastapi_sniper.py.")
+
+if __name__ == "__main__":
+    asyncio.run(main())
