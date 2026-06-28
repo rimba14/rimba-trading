@@ -6866,11 +6866,15 @@ class AIAgent:
             _bt = self._get_bedrock_transport()
             region = getattr(self, "_bedrock_region", None) or "us-east-1"
             guardrail = getattr(self, "_bedrock_guardrail_config", None)
+            _ephemeral_out = getattr(self, "_ephemeral_max_output_tokens", None)
+            if _ephemeral_out is not None:
+                self._ephemeral_max_output_tokens = None
+            _resolved_max = _ephemeral_out if _ephemeral_out is not None else (self.max_tokens or 4096)
             return _bt.build_kwargs(
                 model=self.model,
                 messages=api_messages,
                 tools=self.tools,
-                max_tokens=self.max_tokens or 4096,
+                max_tokens=_resolved_max,
                 region=region,
                 guardrail_config=guardrail,
             )
@@ -6889,13 +6893,17 @@ class AIAgent:
                 )
             )
             is_xai_responses = self.provider == "xai" or self._base_url_hostname == "api.x.ai"
+            _ephemeral_out = getattr(self, "_ephemeral_max_output_tokens", None)
+            if _ephemeral_out is not None:
+                self._ephemeral_max_output_tokens = None
+            _resolved_max = _ephemeral_out if _ephemeral_out is not None else self.max_tokens
             return _ct.build_kwargs(
                 model=self.model,
                 messages=api_messages,
                 tools=self.tools,
                 reasoning_config=self.reasoning_config,
                 session_id=getattr(self, "session_id", None),
-                max_tokens=self.max_tokens,
+                max_tokens=_resolved_max,
                 request_overrides=self.request_overrides,
                 is_github_responses=is_github_responses,
                 is_codex_backend=is_codex_backend,
@@ -6970,12 +6978,14 @@ class AIAgent:
         if _ephemeral_out is not None:
             self._ephemeral_max_output_tokens = None
 
+        _resolved_max_tokens = _ephemeral_out if _ephemeral_out is not None else self.max_tokens
+
         return _ct.build_kwargs(
             model=self.model,
             messages=api_messages,
             tools=self.tools,
             timeout=self._resolved_api_call_timeout(),
-            max_tokens=self.max_tokens,
+            max_tokens=_resolved_max_tokens,
             ephemeral_max_output_tokens=_ephemeral_out,
             max_tokens_param_fn=self._max_tokens_param,
             reasoning_config=self.reasoning_config,
@@ -10523,6 +10533,34 @@ class AIAgent:
                                     "partial": True,
                                     "failed": True,
                                     "compression_exhausted": True,
+                                }
+                            restart_with_compressed_messages = True
+                            break
+                        elif "max_tokens" in error_msg.lower():
+                            # Heuristic fallback: if we can't parse the available tokens but
+                            # the error clearly mentions max_tokens, try halving the current
+                            # output cap. This prevents incorrectly halving context_length
+                            # when the input is fine but the output cap is too ambitious.
+                            current_out = self.max_tokens if self.max_tokens else 4096
+                            safe_out = max(1, current_out // 2)
+                            self._ephemeral_max_output_tokens = safe_out
+                            self._vprint(
+                                f"{self.log_prefix}⚠️  Output cap error detected (unparsed) — "
+                                f"retrying with halved max_tokens={safe_out:,} "
+                                f"(previous={current_out:,}; context_length unchanged at {old_ctx:,})",
+                                force=True,
+                            )
+                            compression_attempts += 1
+                            if compression_attempts > max_compression_attempts:
+                                self._vprint(f"{self.log_prefix}❌ Max compression attempts ({max_compression_attempts}) reached.", force=True)
+                                self._persist_session(messages, conversation_history)
+                                return {
+                                    "messages": messages,
+                                    "completed": False,
+                                    "api_calls": api_call_count,
+                                    "error": f"Context length exceeded: max output-cap retries ({max_compression_attempts}) reached.",
+                                    "partial": True,
+                                    "failed": True,
                                 }
                             restart_with_compressed_messages = True
                             break
