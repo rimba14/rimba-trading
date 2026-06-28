@@ -14,11 +14,6 @@ try:
 except ImportError:
     HAS_GEMINI = False
 
-try:
-    import groq  # noqa: F401
-    HAS_GROQ_SDK = True
-except ImportError:
-    HAS_GROQ_SDK = False
 
 class UniversalContextLayer(BaseModule):
     """
