@@ -508,3 +508,76 @@ class TestGenerateSummary:
         summary = await tc._generate_summary_async("Turn content", metrics)
 
         assert summary == "[CONTEXT SUMMARY]:"
+
+
+# ---------------------------------------------------------------------------
+# Boundary Alignment and Tool Group Preservation
+# ---------------------------------------------------------------------------
+
+class TestTrajectoryCompressionBoundary:
+    def test_align_boundary_forward(self):
+        tc = _make_compressor()
+        trajectory = [
+            {"from": "gpt", "value": "calling"},   # 0
+            {"from": "tool", "value": "res 1"},    # 1
+            {"from": "tool", "value": "res 2"},    # 2
+            {"from": "human", "value": "next"},    # 3
+        ]
+        # Start at 1 (tool) -> slide to 3 (human)
+        assert tc._align_boundary_forward(trajectory, 1) == 3
+        # Start at 0 (gpt) -> stay at 0
+        assert tc._align_boundary_forward(trajectory, 0) == 0
+
+    def test_align_boundary_backward(self):
+        tc = _make_compressor()
+        trajectory = [
+            {"from": "gpt", "value": "calling"},   # 0
+            {"from": "tool", "value": "res 1"},    # 1
+            {"from": "tool", "value": "res 2"},    # 2
+            {"from": "human", "value": "next"},    # 3
+        ]
+        # Boundary at 2 (splits tool group) -> pull to 0
+        assert tc._align_boundary_backward(trajectory, 2) == 0
+        # Boundary at 3 (after last tool) -> pull to 0
+        assert tc._align_boundary_backward(trajectory, 3) == 0
+        # Boundary at 1 (exactly after GPT, before tools) -> pulls back to 0
+        assert tc._align_boundary_backward(trajectory, 1) == 0
+
+    def test_tool_group_not_split_end_to_end(self):
+        config = CompressionConfig(
+            target_max_tokens=20,  # Force compression
+            protect_last_n_turns=0,
+            add_summary_notice=False
+        )
+        tc = _make_compressor(config)
+        # Mock 1 token per 4 chars for counting
+        tc.tokenizer.encode = lambda text: [0] * ((len(text) + 3) // 4)
+
+        trajectory = [
+            {"from": "system", "value": "sys"},           # 0
+            {"from": "human", "value": "hi"},            # 1
+            {"from": "gpt", "value": "hello"},           # 2
+            {"from": "human", "value": "do 7 things"},   # 3
+            {"from": "gpt", "value": "calling tools"},   # 4 (parent)
+            {"from": "tool", "value": "res A"},          # 5
+            {"from": "tool", "value": "res B"},          # 6
+            {"from": "tool", "value": "res C"},          # 7
+            {"from": "tool", "value": "res D"},          # 8
+            {"from": "tool", "value": "res E"},          # 9
+            {"from": "tool", "value": "res F"},          # 10
+            {"from": "tool", "value": "res G"},          # 11
+            {"from": "human", "value": "thanks"},        # 12
+        ]
+
+        with patch.object(tc, "_generate_summary", return_value="[CONTEXT SUMMARY]: Summary"):
+            compressed, metrics = tc.compress_trajectory(trajectory)
+
+        assert metrics.was_compressed
+
+        # Verify no tool message exists in the result without its GPT parent
+        seen_gpt = False
+        for i, turn in enumerate(compressed):
+            if turn["from"] == "gpt":
+                seen_gpt = True
+            if turn["from"] == "tool":
+                assert seen_gpt, f"Orphaned tool message found at index {i}"
