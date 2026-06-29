@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 import logging
@@ -37,9 +38,9 @@ def run_btc_deepdive():
         logging.error(f"Error in sigproc.get_tick_dataframe:\n{traceback.format_exc()}")
 
     # Force oracle update
-    logging.info(f"Executing sentinel_slow_loop.update_slow_oracles('{symbol}', force_refresh=True)...")
+    logging.info(f"Executing asyncio.run(sentinel_slow_loop.update_slow_oracles('{symbol}', force_refresh=True))...")
     try:
-        sentinel_slow_loop.update_slow_oracles(symbol, force_refresh=True)
+        asyncio.run(sentinel_slow_loop.update_slow_oracles(symbol, force_refresh=True))
     except Exception as e:
         logging.error(f"CRITICAL: Exception caught in update_slow_oracles for {symbol}:\n{traceback.format_exc()}")
 
