@@ -2034,7 +2034,7 @@ class AIAgent:
         # ("switched to anthropic, tui keeps trying openrouter").
         old_norm = (old_provider or "").strip().lower()
         new_norm = (new_provider or "").strip().lower()
-        if old_norm and new_norm and old_norm != new_norm:
+        if old_norm and new_norm and old_norm != new_norm and hasattr(self, "_fallback_chain"):
             self._fallback_chain = [
                 entry for entry in self._fallback_chain
                 if (entry.get("provider") or "").strip().lower() not in {old_norm, new_norm}
@@ -10612,26 +10612,19 @@ class AIAgent:
 
                     # Check for non-retryable client errors.  The classifier
                     # already accounts for 413, 429, 529 (transient), context
-                    # overflow, and generic-400 heuristics.  Local validation
-                    # errors (ValueError, TypeError) are programming bugs.
-                    is_local_validation_error = (
-                        isinstance(api_error, (ValueError, TypeError))
-                        and not isinstance(api_error, UnicodeEncodeError)
-                    )
+                    # overflow, local validation errors (ValueError, TypeError),
+                    # and generic-400 heuristics.
                     is_client_error = (
-                        is_local_validation_error
-                        or (
-                            not classified.retryable
-                            and not classified.should_compress
-                            and classified.reason not in (
-                                FailoverReason.rate_limit,
-                                FailoverReason.billing,
-                                FailoverReason.overloaded,
-                                FailoverReason.context_overflow,
-                                FailoverReason.payload_too_large,
-                                FailoverReason.long_context_tier,
-                                FailoverReason.thinking_signature,
-                            )
+                        not classified.retryable
+                        and not classified.should_compress
+                        and classified.reason not in (
+                            FailoverReason.rate_limit,
+                            FailoverReason.billing,
+                            FailoverReason.overloaded,
+                            FailoverReason.context_overflow,
+                            FailoverReason.payload_too_large,
+                            FailoverReason.long_context_tier,
+                            FailoverReason.thinking_signature,
                         )
                     ) and not is_context_length_error
 
