@@ -10578,7 +10578,7 @@ class AIAgent:
                             }
                         self._emit_status(f"🗜️ Context too large (~{approx_tokens:,} tokens) — compressing ({compression_attempts}/{max_compression_attempts})...")
 
-                        original_len = len(messages)
+                        original_tokens = approx_tokens or estimate_messages_tokens_rough(messages)
                         messages, active_system_prompt = self._compress_context(
                             messages, system_message, approx_tokens=approx_tokens,
                             task_id=effective_task_id,
@@ -10588,9 +10588,10 @@ class AIAgent:
                         # messages to the new session, not skipping them.
                         conversation_history = None
 
-                        if len(messages) < original_len or new_ctx and new_ctx < old_ctx:
-                            if len(messages) < original_len:
-                                self._emit_status(f"🗜️ Compressed {original_len} → {len(messages)} messages, retrying...")
+                        new_tokens = estimate_messages_tokens_rough(messages)
+                        if new_tokens < original_tokens or new_ctx and new_ctx < old_ctx:
+                            if new_tokens < original_tokens:
+                                self._emit_status(f"🗜️ Compressed {original_tokens:,} → {new_tokens:,} tokens, retrying...")
                             time.sleep(2)  # Brief pause between compression retries
                             restart_with_compressed_messages = True
                             break
