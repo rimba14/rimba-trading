@@ -1174,8 +1174,10 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
                 logging.warning(f"[SLOW_LOOP] [STAGNANT] Asset flatlining. Skipping cycle to protect matrix stability.")
                 import os as _os, json as _json
                 _os.makedirs("shap_diagnostics", exist_ok=True)
-                with open(f"shap_diagnostics/{symbol}_stagnant.json", "w") as f:
-                    _json.dump({"status": "STAGNANT", "variance": float(price_variance) if not pd.isna(price_variance) else 0.0, "volume": float(cumulative_volume)}, f)
+                def _write_stagnant_diag(s, pv, cv):
+                    with open(f"shap_diagnostics/{s}_stagnant.json", "w") as f:
+                        _json.dump({"status": "STAGNANT", "variance": float(pv) if not pd.isna(pv) else 0.0, "volume": float(cv)}, f)
+                threading.Thread(target=_write_stagnant_diag, args=(symbol, price_variance, cumulative_volume), daemon=True).start()
                 return {
                     "df_ml": None, "df_ta": None, "df_m15": df_m15, "df_h1": df_h1, "df_h4": None,
                     "swing_alpha": {}, "latest_swing": {}, "vrs": 1.0,
