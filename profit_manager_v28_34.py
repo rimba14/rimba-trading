@@ -1354,165 +1354,111 @@ class SentinelProfitManager:
         notify(f"**PSR_DEGRADATION**\nPSR={psr_val:.4f} < {PSR_THRESHOLD}\nSRE halt triggered.")
 
     # ── Profit Locking: SL/TP Modification ───────────────────────────────────
-    def _apply_profit_locks(
-        self, pos, ps: PositionState, macro_atr: float,
-        sl_mult: float, tp_mult: float, current_price: float, drawdown: float
-    ):
+    def _get_or_init_initial_sl(
+        self, pos, ps: PositionState, curr: float, macro_atr: float, sl_mult: float, digits: int, is_buy: bool
+    ) -> float:
         """
-        v25.0 profit locking engine with v28.33 Strict Green Guard & 80% Trail Lock.
+        Retrieves or initializes the initial stop-loss level for a position.
         """
-        info = mt5.symbol_info(pos.symbol)
-        if not info:
-            return
-        digits  = info.digits
-        is_buy  = ps.is_buy()
-        entry   = ps.entry_price
-        delta   = ps.profit_delta(current_price)
-        tick    = mt5.symbol_info_tick(pos.symbol)
-        curr    = (tick.bid if is_buy else tick.ask) if tick else current_price
-
-        # For MEAN_REVERSION trades (Meridian), apply the specific meridian exit rules
-        if ps.strategy_type == "MEAN_REVERSION":
-            rates = mt5.copy_rates_from_pos(pos.symbol, mt5.TIMEFRAME_M15, 0, 50)
-            if rates is not None and len(rates) >= 20:
-                closes = np.array([r['close'] for r in rates])
-                
-                # BB Mid (SMA 20)
-                bb_mid = float(np.mean(closes[-20:]))
-                bb_std = float(np.std(closes[-20:]))
-                
-                # KC Mid (EMA 20)
-                alpha = 2.0 / (20.0 + 1.0)
-                kc_mid = closes[-20]
-                for p in closes[-19:]:
-                    kc_mid = p * alpha + kc_mid * (1 - alpha)
-                
-                # ATR 20
-                tr_list = []
-                for i in range(len(rates) - 20, len(rates)):
-                    prev_close = rates[i-1]['close']
-                    tr = max(rates[i]['high'] - rates[i]['low'],
-                             abs(rates[i]['high'] - prev_close),
-                             abs(rates[i]['low'] - prev_close))
-                    tr_list.append(tr)
-                kc_atr = float(np.mean(tr_list))
-                kc_upper = float(kc_mid + 2.0 * kc_atr)
-                kc_lower = float(kc_mid - 2.0 * kc_atr)
-                
-                # Check exit conditions
-                should_exit = False
-                exit_reason = ""
-                if is_buy:
-                    if curr >= bb_mid:
-                        should_exit = True
-                        exit_reason = "Meridian Target hit: Price >= BB Mid"
-                    elif curr >= kc_upper:
-                        should_exit = True
-                        exit_reason = "Meridian Target hit: Price >= KC Upper"
-                else:
-                    if curr <= bb_mid:
-                        should_exit = True
-                        exit_reason = "Meridian Target hit: Price <= BB Mid"
-                    elif curr <= kc_lower:
-                        should_exit = True
-                        exit_reason = "Meridian Target hit: Price <= KC Lower"
-                        
-                if should_exit:
-                    logger.info(f"[MERIDIAN_EXIT] {pos.symbol} #{pos.ticket} exiting: {exit_reason} (Price={curr:.5f}, BB_Mid={bb_mid:.5f}, KC_Upper/Lower={kc_upper if is_buy else kc_lower:.5f})")
-                    market_close(pos, reason=exit_reason)
-                    return
-            return  # Skip Momentum profit locks/Fortress Trail for Mean-Reversion trades
-
-        # ── Strict Green Guard Check (v28.33) ────────────────────────────────
-        is_in_profit = (pos.type == mt5.ORDER_TYPE_BUY and curr > pos.price_open) or \
-                       (pos.type == mt5.ORDER_TYPE_SELL and curr < pos.price_open)
-        if not is_in_profit:
-            return  # STRICT GREEN GUARD: Never calculate or move trails while in the red.
-
-        # Start from current physical levels
-        target_sl = pos.sl
-        modify_sl = False
-
-        # ── Trailing Stop Milestone & Activation Gate (v28.33 Constitution) ──
         initial_sl = getattr(ps, "initial_sl", 0.0)
         if initial_sl == 0.0:
             if pos.sl != 0.0:
                 ps.initial_sl = pos.sl
                 initial_sl = pos.sl
             else:
-                raw_initial = ps.entry_price - (sl_mult * macro_atr) if is_buy else ps.entry_price + (sl_mult * macro_atr)
+                raw_initial = (ps.entry_price - (sl_mult * macro_atr)) if is_buy else (ps.entry_price + (sl_mult * macro_atr))
                 initial_sl = normalize_stop(pos.symbol, curr, raw_initial, is_sl=True, is_buy=is_buy)
                 initial_sl = round(initial_sl, digits)
                 ps.initial_sl = initial_sl
+        return initial_sl
 
-        # Calculate SL Distance
-        sl_dist = abs(entry - initial_sl)
-        if sl_dist <= 0.0:
-            sl_dist = sl_mult * macro_atr
-        if sl_dist <= 0.0:
-            sl_dist = 1.0
+    def _calculate_dynamic_tp_and_guards(
+        self, pos, ps: PositionState, curr: float, macro_atr: float, tp_mult: float, sl_dist: float, digits: int, is_buy: bool
+    ) -> tuple[float, bool, float, float, bool, str, bool]:
+        """
+        Calculates dynamic TP, guards, and regime-aware squashing.
+        Returns (target_tp, modify_tp, d_target, d_guard, trail_allowed, active_regime, is_crypto).
+        """
+        entry = ps.entry_price
 
         # Mandate Symmetric Take Profits: structurally lock TP distance to min 1.5x SL distance
         min_tp_dist = 1.5 * sl_dist
         tp_dist = max(tp_mult * macro_atr, min_tp_dist)
-        
+
         # Determine active regime for D_guard (v30.60 RANGE Logic)
-        active_regime_for_guard = "TRENDING"
+        active_regime = "TRENDING"
         try:
             from arcticdb import Arctic
             store = Arctic("lmdb://C:/Sentinel_Project/data/arctic_cache")
             row = store["oracle_cache"].read(f"{pos.symbol}_meta").data.iloc[-1]
-            active_regime_for_guard = str(row["wasserstein_state"]).upper()
+            active_regime = str(row["wasserstein_state"]).upper()
         except:
             pass
-            
+
         # Crypto Triple-Barrier Protocol: Regime-Aware TP Squashing
         crypto_keywords = {"BTC", "ETH", "SOL", "XRP", "ADA", "DOT", "LINK", "AVAX", "LTC", "BCH", "TRX", "DOGE"}
         is_crypto = any(k in pos.symbol.upper() for k in crypto_keywords)
-        
-        if is_crypto and "RANGE" in active_regime_for_guard:
-            tp_dist *= 0.15 # Squash Take Profit distance by 0.15x
+
+        if is_crypto and "RANGE" in active_regime:
+            tp_dist *= 0.15  # Squash Take Profit distance by 0.15x
 
         # Always recompute TP dynamically
         new_tp = (entry + tp_dist) if is_buy else (entry - tp_dist)
-        target_tp  = normalize_stop(pos.symbol, curr, new_tp, is_sl=False, is_buy=is_buy)
-        target_tp  = round(target_tp, digits)
-        modify_tp  = (pos.tp == 0.0 or abs(pos.tp - target_tp) > 1e-5)
+        target_tp = normalize_stop(pos.symbol, curr, new_tp, is_sl=False, is_buy=is_buy)
+        target_tp = round(target_tp, digits)
+        modify_tp = (pos.tp == 0.0 or abs(pos.tp - target_tp) > 1e-5)
 
         # Calculate Target Path
         d_target = abs(target_tp - entry)
-        
-        if "RANGE" in active_regime_for_guard:
+
+        if "RANGE" in active_regime:
             d_guard = 0.50 * d_target
         else:
             d_guard = 0.80 * d_target
 
         d_current = abs(curr - entry)
-
         trail_allowed = (d_current >= d_guard)
-        
-        # Crypto Regime-Aware TP Squashing Scale Out
-        if is_crypto and "RANGE" in active_regime_for_guard:
+
+        return target_tp, modify_tp, d_target, d_guard, trail_allowed, active_regime, is_crypto
+
+    def _handle_regime_aware_harvesting(
+        self, pos, ps: PositionState, is_crypto: bool, active_regime: str,
+        d_current: float, d_guard: float, macro_atr: float, trail_allowed: bool,
+        info=None, tick=None
+    ) -> bool:
+        """
+        Manages scale-outs for Crypto and Range regimes.
+        Returns the updated trail_allowed flag.
+        """
+        if is_crypto and "RANGE" in active_regime:
             if d_current >= 1.75 * macro_atr and not getattr(ps, "crypto_squash_done", False):
                 logger.info(f"[CRYPTO_SQUASH] {pos.symbol} breached +1.75 ATR in RANGE. Liquidating 75%.")
-                tick = mt5.symbol_info_tick(pos.symbol)
-                info = mt5.symbol_info(pos.symbol)
                 if safe_scale_out(pos, ps, 0.75, "CRYPTO_RANGE_HARVEST", info, tick):
                     ps.crypto_squash_done = True
-            
+
             # Disable parabolic trailing
             trail_allowed = False
-        
+
         # Scenario A: Terminal RANGE Harvest (Non-Crypto)
-        elif "RANGE" in active_regime_for_guard and d_current >= d_guard and not ps.zone1_done:
+        elif "RANGE" in active_regime and d_current >= d_guard and not ps.zone1_done:
             logger.info(f"[RANGE_HARVEST] {pos.symbol} breached D_guard {d_guard:.5f} in RANGE. Harvesting 75%.")
-            tick = mt5.symbol_info_tick(pos.symbol)
-            info = mt5.symbol_info(pos.symbol)
             if safe_scale_out(pos, ps, 0.75, "RANGE_TERMINAL_HARVEST", info, tick):
                 ps.zone1_done = True
 
+        return trail_allowed
 
-        # Unconditional Stop Freeze
+    def _calculate_trailing_sl(
+        self, pos, ps: PositionState, curr: float, initial_sl: float,
+        trail_allowed: bool, d_current: float, d_target: float,
+        macro_atr: float, digits: int, is_buy: bool
+    ) -> tuple[float, bool]:
+        """
+        Encapsulates SL trailing logic including the tight 85% TP trail.
+        Returns (target_sl, modify_sl).
+        """
+        target_sl = pos.sl
+        modify_sl = False
+
         if not trail_allowed:
             # Stop loss must remain frozen at initial_sl
             target_sl = initial_sl
@@ -1521,11 +1467,11 @@ class SentinelProfitManager:
             # Trailing is allowed after 80% target is reached
             # Let's trail SL at 1.5 * macro_atr behind current price to protect profits
             trail_sl = (curr - 1.5 * macro_atr) if is_buy else (curr + 1.5 * macro_atr)
-            
+
             # Tighter trail at 85% TP Killshot (0.5 * macro_atr behind current price)
             if d_current >= 0.85 * d_target:
                 trail_sl = (curr - 0.5 * macro_atr) if is_buy else (curr + 0.5 * macro_atr)
-                
+
             # Move only in the direction that protects the trade (advance_sl logic)
             candidate = normalize_stop(pos.symbol, curr, trail_sl, is_sl=True, is_buy=is_buy)
             candidate = round(candidate, digits)
@@ -1536,28 +1482,157 @@ class SentinelProfitManager:
                 target_sl = candidate
                 modify_sl = True
 
-        # ── Dispatch modification ────────────────────────────────────────────
-        if modify_sl or modify_tp:
-            mod_req = {
-                "action":   mt5.TRADE_ACTION_SLTP,
-                "symbol":   pos.symbol,
-                "position": pos.ticket,
-                "sl":       float(target_sl),
-                "tp":       float(target_tp),
-            }
-            res = mt5.order_send(mod_req)
-            if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-                logger.info(
-                    f"[PROFIT_LOCK] {pos.symbol} #{pos.ticket}: "
-                    f"SL={target_sl:.5f} TP={target_tp:.5f} | "
-                    f"R={ps.profit_r(current_price, macro_atr, sl_mult):.2f}"
-                )
+        return target_sl, modify_sl
+
+    def _execute_sl_tp_modification(
+        self, pos, ps: PositionState, target_sl: float, target_tp: float,
+        modify_sl: bool, modify_tp: bool, current_price: float,
+        macro_atr: float, sl_mult: float
+    ) -> None:
+        """
+        Handles mt5.order_send for SL/TP modifications and associated logging.
+        """
+        if not (modify_sl or modify_tp):
+            return
+
+        mod_req = {
+            "action":   mt5.TRADE_ACTION_SLTP,
+            "symbol":   pos.symbol,
+            "position": pos.ticket,
+            "sl":       float(target_sl),
+            "tp":       float(target_tp),
+        }
+        res = mt5.order_send(mod_req)
+        if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+            logger.info(
+                f"[PROFIT_LOCK] {pos.symbol} #{pos.ticket}: "
+                f"SL={target_sl:.5f} TP={target_tp:.5f} | "
+                f"R={ps.profit_r(current_price, macro_atr, sl_mult):.2f}"
+            )
+        else:
+            code = res.retcode if res else "N/A"
+            msg  = res.comment if res else ""
+            logger.warning(
+                f"[PROFIT_LOCK_FAIL] {pos.symbol} #{pos.ticket}: {code} {msg}"
+            )
+
+    def _handle_meridian_exit(self, pos, ps: PositionState, curr: float) -> bool:
+        """
+        v28.33 Meridian exit logic for MEAN_REVERSION strategies.
+        Returns True if strategy_type is MEAN_REVERSION (indicates no further processing needed).
+        """
+        if ps.strategy_type != "MEAN_REVERSION":
+            return False
+
+        rates = mt5.copy_rates_from_pos(pos.symbol, mt5.TIMEFRAME_M15, 0, 50)
+        if rates is not None and len(rates) >= 20:
+            closes = np.array([r['close'] for r in rates])
+            is_buy = ps.is_buy()
+
+            # BB Mid (SMA 20)
+            bb_mid = float(np.mean(closes[-20:]))
+
+            # KC Mid (EMA 20)
+            alpha = 2.0 / (20.0 + 1.0)
+            kc_mid = closes[-20]
+            for p in closes[-19:]:
+                kc_mid = p * alpha + kc_mid * (1 - alpha)
+
+            # ATR 20
+            tr_list = []
+            for i in range(len(rates) - 20, len(rates)):
+                prev_close = rates[i-1]['close']
+                tr = max(rates[i]['high'] - rates[i]['low'],
+                         abs(rates[i]['high'] - prev_close),
+                         abs(rates[i]['low'] - prev_close))
+                tr_list.append(tr)
+            kc_atr = float(np.mean(tr_list))
+            kc_upper = float(kc_mid + 2.0 * kc_atr)
+            kc_lower = float(kc_mid - 2.0 * kc_atr)
+
+            # Check exit conditions
+            should_exit = False
+            exit_reason = ""
+            if is_buy:
+                if curr >= bb_mid:
+                    should_exit = True
+                    exit_reason = "Meridian Target hit: Price >= BB Mid"
+                elif curr >= kc_upper:
+                    should_exit = True
+                    exit_reason = "Meridian Target hit: Price >= KC Upper"
             else:
-                code = res.retcode if res else "N/A"
-                msg  = res.comment if res else ""
-                logger.warning(
-                    f"[PROFIT_LOCK_FAIL] {pos.symbol} #{pos.ticket}: {code} {msg}"
+                if curr <= bb_mid:
+                    should_exit = True
+                    exit_reason = "Meridian Target hit: Price <= BB Mid"
+                elif curr <= kc_lower:
+                    should_exit = True
+                    exit_reason = "Meridian Target hit: Price <= KC Lower"
+
+            if should_exit:
+                logger.info(
+                    f"[MERIDIAN_EXIT] {pos.symbol} #{pos.ticket} exiting: {exit_reason} "
+                    f"(Price={curr:.5f}, BB_Mid={bb_mid:.5f}, KC_Upper/Lower={kc_upper if is_buy else kc_lower:.5f})"
                 )
+                market_close(pos, reason=exit_reason)
+
+        return True
+
+    def _apply_profit_locks(
+        self, pos, ps: PositionState, macro_atr: float,
+        sl_mult: float, tp_mult: float, current_price: float, drawdown: float
+    ):
+        """
+        v25.0 profit locking engine with v28.33 Strict Green Guard & 80% Trail Lock.
+        Refactored into modular components for improved maintainability.
+        """
+        info = mt5.symbol_info(pos.symbol)
+        if not info:
+            return
+
+        digits = info.digits
+        is_buy = ps.is_buy()
+        tick   = mt5.symbol_info_tick(pos.symbol)
+        curr   = (tick.bid if is_buy else tick.ask) if tick else current_price
+
+        # 1. Meridian Exit logic for Mean Reversion
+        if self._handle_meridian_exit(pos, ps, curr):
+            return
+
+        # 2. Strict Green Guard: No trail moves in the red
+        is_in_profit = (pos.type == mt5.ORDER_TYPE_BUY and curr > pos.price_open) or \
+                       (pos.type == mt5.ORDER_TYPE_SELL and curr < pos.price_open)
+        if not is_in_profit:
+            return
+
+        # 3. Initial SL & SL distance
+        initial_sl = self._get_or_init_initial_sl(pos, ps, curr, macro_atr, sl_mult, digits, is_buy)
+        sl_dist = abs(ps.entry_price - initial_sl)
+        if sl_dist <= 0.0:
+            sl_dist = sl_mult * macro_atr
+        if sl_dist <= 0.0:
+            sl_dist = 1.0
+
+        # 4. TP, Guards, and Trail Activation thresholds
+        target_tp, modify_tp, d_target, d_guard, trail_allowed, active_regime, is_crypto = \
+            self._calculate_dynamic_tp_and_guards(pos, ps, curr, macro_atr, tp_mult, sl_dist, digits, is_buy)
+
+        d_current = abs(curr - ps.entry_price)
+
+        # 5. Regime-Aware Harvesting (Crypto Squash / Range Harvest)
+        trail_allowed = self._handle_regime_aware_harvesting(
+            pos, ps, is_crypto, active_regime, d_current, d_guard, macro_atr, trail_allowed,
+            info=info, tick=tick
+        )
+
+        # 6. Trailing SL calculation
+        target_sl, modify_sl = self._calculate_trailing_sl(
+            pos, ps, curr, initial_sl, trail_allowed, d_current, d_target, macro_atr, digits, is_buy
+        )
+
+        # 7. Broker modification dispatch
+        self._execute_sl_tp_modification(
+            pos, ps, target_sl, target_tp, modify_sl, modify_tp, current_price, macro_atr, sl_mult
+        )
 
     # ── Event Horizon Protection ──────────────────────────────────────────────
     def _event_horizon_protection(self, pos, ps):
