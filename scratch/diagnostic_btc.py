@@ -11,7 +11,9 @@ sys.path.append(r"C:\Sentinel_Project")
 import sentinel_slow_loop
 import gitagent_sigproc as sigproc
 
-def run_btc_deepdive():
+import asyncio
+
+async def run_btc_deepdive():
     logging.info("Starting Deep Inference Audit: BTCUSD")
     
     # Initialize MT5
@@ -22,12 +24,12 @@ def run_btc_deepdive():
     symbol = "BTCUSD"
     
     # Ensure symbol is selected
-    mt5.symbol_select(symbol, True)
-    mt5.symbol_info_tick(symbol)
+    await asyncio.to_thread(mt5.symbol_select, symbol, True)
+    await asyncio.to_thread(mt5.symbol_info_tick, symbol)
 
     # Check tick counts via sigproc
     try:
-        df = sigproc.get_tick_dataframe(symbol, 2000)
+        df = await asyncio.to_thread(sigproc.get_tick_dataframe, symbol, 2000)
         if df is None:
             logging.error(f"sigproc.get_tick_dataframe returned None for {symbol}")
         else:
@@ -39,7 +41,7 @@ def run_btc_deepdive():
     # Force oracle update
     logging.info(f"Executing sentinel_slow_loop.update_slow_oracles('{symbol}', force_refresh=True)...")
     try:
-        sentinel_slow_loop.update_slow_oracles(symbol, force_refresh=True)
+        await sentinel_slow_loop.update_slow_oracles(symbol, force_refresh=True)
     except Exception as e:
         logging.error(f"CRITICAL: Exception caught in update_slow_oracles for {symbol}:\n{traceback.format_exc()}")
 
