@@ -113,7 +113,7 @@ def trigger_background_retraining(reason: str):
 
 
 
-def _pre_scan_watchlist(watchlist: list):
+async def _pre_scan_watchlist(watchlist: list):
     """
     Directive 3: Global Pre-Scan for Market Neutralization.
     Calculates relative performance ranks across the entire watchlist.
@@ -123,39 +123,46 @@ def _pre_scan_watchlist(watchlist: list):
     
     logging.info(f"[ALPHA_FACTORY] Executing Cross-Sectional Pre-Scan ({len(watchlist)} assets)...")
     
-    for symbol in watchlist:
+    semaphore = asyncio.Semaphore(5)
+
+    async def scan_symbol(symbol):
         try:
-            # 1. Force the symbol into Market Watch
-            mt5.symbol_select(symbol, True)
+            async with semaphore:
+                # 1. Force the symbol into Market Watch
+                await asyncio.to_thread(mt5.symbol_select, symbol, True)
 
-            # 2. Force a single tick request to wake up the broker's data stream
-            mt5.symbol_info_tick(symbol)
+                # 2. Force a single tick request to wake up the broker's data stream
+                await asyncio.to_thread(mt5.symbol_info_tick, symbol)
 
-            # 3. Now safely request the OHLCV history with async pre-fetch retry loop
-            rates = None
-            max_retries = 5
-            for attempt in range(max_retries):
-                rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M15, 0, 96)
-                if rates is not None and len(rates) > 0:
-                    break
-                time.sleep(1.0)
+                # 3. Now safely request the OHLCV history with async pre-fetch retry loop
+                rates = None
+                max_retries = 5
+                for attempt in range(max_retries):
+                    rates = await asyncio.to_thread(mt5.copy_rates_from_pos, symbol, mt5.TIMEFRAME_M15, 0, 96)
+                    if rates is not None and len(rates) > 0:
+                        break
+                    await asyncio.sleep(1.0)
 
-            if rates is None or len(rates) == 0:
-                err = mt5.last_error()
-                print(f"[ALERT] [DATA STARVATION] MT5 failed to fetch history for {symbol} after {max_retries} attempts. MT5 Error: {err}")
-                metrics[symbol] = 0.0
-                continue
+                if rates is None or len(rates) == 0:
+                    err = mt5.last_error()
+                    print(f"[ALERT] [DATA STARVATION] MT5 failed to fetch history for {symbol} after {max_retries} attempts. MT5 Error: {err}")
+                    return symbol, 0.0
 
-            if len(rates) > 1:
-                close_now = rates[-1]['close']
-                close_prev = rates[0]['close']
-                momentum = (close_now - close_prev) / (close_prev + 1e-9)
-                metrics[symbol] = momentum
-            else:
-                metrics[symbol] = 0.0
+                if len(rates) > 1:
+                    close_now = rates[-1]['close']
+                    close_prev = rates[0]['close']
+                    momentum = (close_now - close_prev) / (close_prev + 1e-9)
+                    return symbol, momentum
+                else:
+                    return symbol, 0.0
         except Exception as e:
             logging.warning(f"[ALPHA_FACTORY] Pre-scan failed for {symbol}: {e}")
-            metrics[symbol] = 0.0
+            return symbol, 0.0
+
+    tasks = [scan_symbol(s) for s in watchlist]
+    results = await asyncio.gather(*tasks)
+    for sym, momentum in results:
+        metrics[sym] = momentum
             
     _GLOBAL_CS_RANKS = feat_eng.compute_cross_sectional_ranks(metrics)
     logging.info(f"[ALPHA_FACTORY] Cross-Sectional Ranks computed for {len(_GLOBAL_CS_RANKS)} symbols.")
@@ -820,7 +827,7 @@ def _run_shap(symbol: str, x_vec: list, f_keys: list, direction: int, p_final: f
         return None
 
 # -- Meta-Conviction (Phase 2 - Meta-Labeling Architecture) -------------------
-def get_meta_conviction(symbol: str, features: dict, direction: int, base_p: float) -> float:
+async def get_meta_conviction(symbol: str, features: dict, direction: int, base_p: float) -> float:
     """
     v29.0: Multi-Modal 5-feature Alpha Factory vector.
     [xgb_p, kronos_p, wasserstein_state, faiss_sim, sentiment_score]
@@ -844,7 +851,7 @@ def get_meta_conviction(symbol: str, features: dict, direction: int, base_p: flo
         float(features.get("sentiment_score", features.get("macro_sent", 0.5)))
     ]
 
-    moe = _moe_reason(symbol, features, direction)
+    moe = await _moe_reason_async(symbol, features, direction)
     reasoning_conf = float(moe.get("confidence", 0.500))
     reasoning_text = moe.get("reasoning", "N/A")
     reasoning_decision = moe.get("decision", "HOLD")
@@ -864,7 +871,7 @@ def get_meta_conviction(symbol: str, features: dict, direction: int, base_p: flo
         strength = max(0.6, reasoning_conf)
         p_final = 0.5 + (base_p - 0.5) * strength
 
-    drift_override = _run_shap(symbol, x_vec, f_keys, direction, p_final, reasoning_text)
+    drift_override = await asyncio.to_thread(_run_shap, symbol, x_vec, f_keys, direction, p_final, reasoning_text)
     if drift_override is not None:
         p_final = drift_override
 
@@ -1040,7 +1047,7 @@ def push_to_orchestrator(payload: Dict[str, Any]):
         logging.error(f"[COGNITION_ROUTE] [FAIL] Error handling HITL staging logic: {e}")
 
 # -- Main Oracle Update --------------------------------------------------------
-def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
+async def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
     global _MODEL_DRIFT_HALT, _OFFICIAL_REGIME, _WASSERSTEIN_HISTORY, _LAST_UPDATE
     if _MODEL_DRIFT_HALT:
         logging.critical(f"[CRITICAL MODEL DRIFT] Autonomous trading is HALTED due to model mode collapse.")
@@ -1057,43 +1064,46 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
     # -- Macro Halt & Black Swan Override (v19.5) ----------------------------
     m_state = {"global_macro_sentiment": 0.0, "black_swan_risk": 0.0, "asset_specific_catalysts": {}}
     
-    if HALT_PATH.exists():
+    if await asyncio.to_thread(HALT_PATH.exists):
         logging.critical("[MACRO_HALT] Global suspension active. Sleeping 60 s.")
-        time.sleep(60)
+        await asyncio.sleep(60)
         return None
 
     try:
         macro_path = PROJECT_ROOT / "data" / "macro_state.json"
-        if macro_path.exists():
-            with open(macro_path, "r") as f:
-                m_state = copy.deepcopy(json.load(f))
-                if m_state.get("black_swan_risk", 0.0) > 0.85:
-                    logging.critical(f"[BLACK_SWAN_OVERRIDE] Risk={m_state['black_swan_risk']:.2f} > 0.85. Forcing Conviction to 0.0 and LIQUIDATING ALL.")
-                    push_to_orchestrator({
-                        "symbol": "ALL",
-                        "direction": "LIQUIDATE",
-                        "conviction": 0.0,
-                        "reasoning": "BLACK SWAN SUPREME OVERRIDE",
-                        "timestamp": int(time.time())
-                    })
-                    return None
+        if await asyncio.to_thread(macro_path.exists):
+            def _load_macro():
+                with open(macro_path, "r") as f:
+                    return json.load(f)
+            m_state_raw = await asyncio.to_thread(_load_macro)
+            m_state = copy.deepcopy(m_state_raw)
+            if m_state.get("black_swan_risk", 0.0) > 0.85:
+                logging.critical(f"[BLACK_SWAN_OVERRIDE] Risk={m_state['black_swan_risk']:.2f} > 0.85. Forcing Conviction to 0.0 and LIQUIDATING ALL.")
+                await asyncio.to_thread(push_to_orchestrator, {
+                    "symbol": "ALL",
+                    "direction": "LIQUIDATE",
+                    "conviction": 0.0,
+                    "reasoning": "BLACK SWAN SUPREME OVERRIDE",
+                    "timestamp": int(time.time())
+                })
+                return None
     except Exception as e:
         logging.warning(f"[MACRO_STATE] Failed to check black swan risk: {e}")
 
-    if not force_refresh and _check_staleness(symbol):
+    if not force_refresh and await asyncio.to_thread(_check_staleness, symbol):
         logging.info(f"[{symbol}] Previous signal is stale. Curing via fresh oracle update...")
 
-    time.sleep(random.uniform(0.05, 0.3))
+    await asyncio.sleep(random.uniform(0.05, 0.3))
 
     df_m15 = df_ta = df_ml = None
     latest_swing = None # v27.0: Store swing alpha features for Heuristic Override
     df_h1 = df_h4 = swing_alpha = None
     try:
         logging.info(f"[{symbol}] Updating high-resolution oracles (v21.0)...")
-        mt5.symbol_select(symbol, True)
+        await asyncio.to_thread(mt5.symbol_select, symbol, True)
         try:
             from feature_engineering import ingest_mtf_ohlcv, compute_swing_alpha
-            df_h1, df_h4 = ingest_mtf_ohlcv(symbol)
+            df_h1, df_h4 = await asyncio.to_thread(ingest_mtf_ohlcv, symbol)
             if df_h1 is not None and len(df_h1) >= 50:
                 swing_alpha = compute_swing_alpha(df_h1, df_h4, symbol=symbol)
                 latest_swing = swing_alpha.iloc[-1]
@@ -1114,16 +1124,16 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
             logging.warning(f"[{symbol}] v27.0 Swing Alpha failed: {_h1_err}. Proceeding with tick fallback.")
         
         # 1. Force a single tick request to wake up the broker's data stream
-        mt5.symbol_info_tick(symbol)
+        await asyncio.to_thread(mt5.symbol_info_tick, symbol)
         
         # Directive 1: Increase lookback by 100 (from 2000 to 2100)
         df_m15 = None
         max_retries = 5
         for attempt in range(max_retries):
-            df_m15 = sigproc.get_tick_dataframe(symbol, 2100)
+            df_m15 = await asyncio.to_thread(sigproc.get_tick_dataframe, symbol, 2100)
             if df_m15 is not None and len(df_m15) >= 512:
                 break
-            time.sleep(1.0)
+            await asyncio.sleep(1.0)
 
         if df_m15 is None or len(df_m15) < 512:
             # Directive 2: M1 OHLCV Anti-Starvation Fallback
@@ -1143,7 +1153,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
 
             try:
                 # Directive 1: Increase lookback by 100 (from 750 to 850)
-                rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, 850)
+                rates = await asyncio.to_thread(mt5.copy_rates_from_pos, symbol, mt5.TIMEFRAME_M1, 0, 850)
                 if rates is not None and len(rates) >= 512:
                     df_m15 = pd.DataFrame(rates)
                     df_m15['time'] = pd.to_datetime(df_m15['time'], unit='s')
@@ -1403,7 +1413,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
         atr = utils.calculate_atr(df_h1) if df_h1 is not None else 0.0010
         logging.info(f"[HMM] {symbol}: Raw={raw_wasser_state} -> Official={wasserstein_state} (p={wasser_prob:.3f}) | ATR(H1)={atr:.5f}")
 
-        _arctic_write(f"{symbol}_wasserstein", pd.DataFrame([{
+        await asyncio.to_thread(_arctic_write, f"{symbol}_wasserstein", pd.DataFrame([{
             "state": wasserstein_state,
             "prob": float(wasser_prob),
             "atr": float(atr),
@@ -1414,10 +1424,10 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
         try:
             import gitagent_hmm
             # 1. Group tick sequences into dollar bars
-            df_bars = ticks_to_dollar_bars(df_m15, threshold=500000.0)
+            df_bars = await asyncio.to_thread(ticks_to_dollar_bars, df_m15, threshold=500000.0)
             
             # 2. Compute OFI and run BOCPD
-            cp_probs = calculate_ofi_and_bocpd(df_bars)
+            cp_probs = await asyncio.to_thread(calculate_ofi_and_bocpd, df_bars)
             
             if df_ta is not None and 'time' in df_ta.columns:
                 times = pd.to_datetime(df_ta['time'])
@@ -1436,7 +1446,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
             logging.error(f"[{symbol}] HMM regime stability check failed: {hmm_err}")
             cond_num = 1.0
             
-        _arctic_write(f"{symbol}_regime_metrics", pd.DataFrame([{
+        await asyncio.to_thread(_arctic_write, f"{symbol}_regime_metrics", pd.DataFrame([{
             "regime_condition_number": float(cond_num),
             "timestamp": utils.get_utc_epoch(),
         }]))
@@ -1542,7 +1552,7 @@ def _safe_extract_with_lookback(sym, val, default_val, key_name):
     return float(default_val)
 
 
-def run_inference_for_symbol(symbol: str, prep_data: dict):
+async def run_inference_for_symbol(symbol: str, prep_data: dict):
     global _MODEL_DRIFT_HALT, _P_SCORE_HISTORY, _DRIFT_RECOVERY_ATTEMPTS, oracle_lib
     global _GLOBAL_CS_RANKS, _CYCLE_P_SCORES, _CYCLE_PENDING_SIGNALS, _VRP_SPREAD
     
@@ -1565,20 +1575,20 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
 
     try:
         # Directive 1: Zero-Variance Bypass Check
-        if _check_dead_market_bypass(symbol, data_quality_flag, atr):
+        if await asyncio.to_thread(_check_dead_market_bypass, symbol, data_quality_flag, atr):
             return
 
         # ── Level 34 SRE: Heuristic Override & ML Bypass ──────────────────
         try:
-            kronos_bridge.update_cognition_cache(symbol, df_ml)
-            k_item = _arctic_read(f"{symbol}_kronos")
+            await asyncio.to_thread(kronos_bridge.update_cognition_cache, symbol, df_ml)
+            k_item = await asyncio.to_thread(_arctic_read, f"{symbol}_kronos")
             if k_item is not None:
                 _k_data = k_item.data.iloc[-1]
                 k_prob = float(_k_data["kronos_prob"])
             else:
                 k_prob = 0.500
             
-            x_prob = get_xgb_prediction(df_ml)
+            x_prob = await asyncio.to_thread(get_xgb_prediction, df_ml)
 
             scores_raw = {
                 "kronos": k_prob,
@@ -1633,7 +1643,7 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
             # Query the highest ELO proposal from registry
             from gitagent_elo_registry import EvolutionaryConsensusRegistry
             elo_registry = EvolutionaryConsensusRegistry()
-            active_proposal = elo_registry.get_highest_elo_proposal()
+            active_proposal = await asyncio.to_thread(elo_registry.get_highest_elo_proposal)
             
             if active_proposal == "ACCURACY_WEIGHTED":
                 p_blend = p_accuracy
@@ -1652,9 +1662,9 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
                     "MAX_CONVICTION": p_max,
                     "SHAP_FILTERED": p_shap
                 }
-                elo_registry.record_prediction(symbol, current_close_price, proposals_predictions)
+                await asyncio.to_thread(elo_registry.record_prediction, symbol, current_close_price, proposals_predictions)
                 # Run self-contained evaluation of pending predictions periodically
-                elo_registry.evaluate_pending_predictions()
+                await asyncio.to_thread(elo_registry.evaluate_pending_predictions)
             except Exception as elo_err:
                 logging.warning(f"[{symbol}] Elo prediction recording failed: {elo_err}")
 
@@ -1663,7 +1673,7 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
             activity_ratio = 1.0
             try:
                 # 1. Group tick sequences into dollar bars
-                df_bars = ticks_to_dollar_bars(df_m15, threshold=500000.0)
+                df_bars = await asyncio.to_thread(ticks_to_dollar_bars, df_m15, threshold=500000.0)
                 if not df_bars.empty:
                     bar_durations = df_bars['time'].diff().dt.total_seconds().dropna().values
                     if len(bar_durations) >= 2:
@@ -1695,7 +1705,7 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
                     if df_ta is not None:
                         price_history = df_ta['close']
                         atr_series = df_ta['WHL_vol'] # standard vol/ATR proxy
-                        _MATH_META_MODEL.optimize_hyperparameters(price_history, atr_series)
+                    await asyncio.to_thread(_MATH_META_MODEL.optimize_hyperparameters, price_history, atr_series)
             except Exception as sweep_err:
                 logging.error(f"[OPTIMIZER] Live parameter sweep failed: {sweep_err}")
                 
@@ -1915,7 +1925,7 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
         
         # Online realized calibration queue outcome update using previous prediction direction correctness
         try:
-            prev_meta_df = _arctic_read(f"{symbol}_meta")
+            prev_meta_df = await asyncio.to_thread(_arctic_read, f"{symbol}_meta")
             if prev_meta_df is not None and not prev_meta_df.data.empty:
                 prev_row = prev_meta_df.data.iloc[-1]
                 prev_p = float(prev_row.get("meta_conviction", 0.5))
@@ -1925,14 +1935,14 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
                     price_change = curr_close - prev_close
                     if prev_p > 0.5:
                         realized = 1.0 if price_change > 0 else 0.0
-                        _MATH_META_MODEL.add_outcome(prev_p, realized)
+                        await asyncio.to_thread(_MATH_META_MODEL.add_outcome, prev_p, realized)
                     elif prev_p < 0.5:
                         realized = 1.0 if price_change < 0 else 0.0
-                        _MATH_META_MODEL.add_outcome(prev_p, realized)
+                        await asyncio.to_thread(_MATH_META_MODEL.add_outcome, prev_p, realized)
         except Exception as cal_err:
             logging.warning(f"[{symbol}] Failed to update calibration queue outcome: {cal_err}")
 
-        p_trend = get_meta_conviction(symbol, local_meta_features, primary_dir, base_p=p_blend)
+        p_trend = await get_meta_conviction(symbol, local_meta_features, primary_dir, base_p=p_blend)
         
         rsi = df_ta["W_rsi"].iloc[-1]
         bbpos = df_ta["B_bbpos"].iloc[-1]
@@ -2113,9 +2123,9 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
         except Exception:
             pass
 
-        _handle_model_drift_detection(symbol, meta_p)
+        await asyncio.to_thread(_handle_model_drift_detection, symbol, meta_p)
 
-        _arctic_write(f"{symbol}_meta", pd.DataFrame([{
+        await asyncio.to_thread(_arctic_write, f"{symbol}_meta", pd.DataFrame([{
             "primary_dir": int(primary_dir),
             "meta_conviction": float(meta_p),
             "wasserstein_state": float(local_meta_features.get("wasserstein_state", 0.0)),
@@ -2152,8 +2162,8 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
             if is_graveyard:
                 logging.warning(f"[{symbol}] [HARD_VETO] [GRAVEYARD_VETO] Cosine similarity to post_mortem_failure vector > 85%. Blocking signal.")
                 return
-            acc_info = mt5.account_info()
-            sym_info = mt5.symbol_info(symbol)
+            acc_info = await asyncio.to_thread(mt5.account_info)
+            sym_info = await asyncio.to_thread(mt5.symbol_info, symbol)
             if acc_info and sym_info:
                 risk_budget = acc_info.balance * 0.02
                 point_value = sym_info.trade_tick_value / (sym_info.trade_tick_size / sym_info.point) if sym_info.trade_tick_size > 0 else sym_info.trade_tick_value
@@ -2252,10 +2262,10 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
                 }, f, indent=4)
             logging.critical(f"[SRE_HALT] FATAL ERROR DETECTED. Ticket dispatched: {diag_file.name}")
 
-def update_slow_oracles(symbol: str, force_refresh: bool = False):
-    prep = fetch_and_calculate_raw_features(symbol, force_refresh)
+async def update_slow_oracles(symbol: str, force_refresh: bool = False):
+    prep = await fetch_and_calculate_raw_features(symbol, force_refresh)
     if prep is not None:
-        run_inference_for_symbol(symbol, prep)
+        await run_inference_for_symbol(symbol, prep)
 
 async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
     global _CYCLE_P_SCORES, _CYCLE_PENDING_SIGNALS, _VRP_SPREAD
@@ -2284,17 +2294,23 @@ async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
     max_workers = 5 
     
     # Pre-Scan the entire watchlist before processing batches
-    _pre_scan_watchlist(watchlist)
+    await _pre_scan_watchlist(watchlist)
     
     # Stage 1: Fetch historical data & Calculate raw features (Parallel, asset-by-asset)
     logging.info(f"[ALPHA_FACTORY] Stage 1: Fetching data and calculating raw features...")
     prep_results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        tasks = [loop.run_in_executor(ex, fetch_and_calculate_raw_features, s, force_refresh) for s in watchlist]
-        results = await asyncio.gather(*tasks)
-        for s, res in zip(watchlist, results):
-            if res is not None:
-                prep_results[s] = res
+
+    semaphore = asyncio.Semaphore(max_workers)
+
+    async def sem_fetch(s):
+        async with semaphore:
+            return await fetch_and_calculate_raw_features(s, force_refresh)
+
+    tasks = [sem_fetch(s) for s in watchlist]
+    results = await asyncio.gather(*tasks)
+    for s, res in zip(watchlist, results):
+        if res is not None:
+            prep_results[s] = res
 
     # Stage 2: Combine all assets into a single unified 2D DataFrame matrix at time t, and run CS_Rank
     logging.info(f"[ALPHA_FACTORY] Stage 2: Performing CS_Rank Matrix Freeze across {len(prep_results)} active assets...")
@@ -2338,17 +2354,21 @@ async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
 
     # Stage 3: Pass perfectly standardized features into micro-batch inference loops
     logging.info(f"[ALPHA_FACTORY] Stage 3: Executing Micro-Batch Inference loops...")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        batch_idx = 1
-        for batch in chunked(watchlist, 10):
-            logging.info(f"[MICRO-BATCH] Processing batch {batch_idx} ({len(batch)} assets)...")
-            active_batch = [s for s in batch if s in prep_results]
-            tasks = [loop.run_in_executor(ex, run_inference_for_symbol, s, prep_results[s]) for s in active_batch]
-            await asyncio.gather(*tasks)
-            gc.collect()
-            if len(batch) == 10:
-                await asyncio.sleep(0.5)
-            batch_idx += 1
+
+    async def sem_inference(s, data):
+        async with semaphore:
+            return await run_inference_for_symbol(s, data)
+
+    batch_idx = 1
+    for batch in chunked(watchlist, 10):
+        logging.info(f"[MICRO-BATCH] Processing batch {batch_idx} ({len(batch)} assets)...")
+        active_batch = [s for s in batch if s in prep_results]
+        tasks = [sem_inference(s, prep_results[s]) for s in active_batch]
+        await asyncio.gather(*tasks)
+        await asyncio.to_thread(gc.collect)
+        if len(batch) == 10:
+            await asyncio.sleep(0.5)
+        batch_idx += 1
         with _CYCLE_LOCK:
             filtered_sigs = []
             for sig in _CYCLE_PENDING_SIGNALS:
@@ -2390,7 +2410,7 @@ async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
         logging.info(f"[SRE] Veto check passed. Dispatching {len(_CYCLE_PENDING_SIGNALS)} qualified signals.")
         for sig in _CYCLE_PENDING_SIGNALS:
             try:
-                push_to_orchestrator(sig)
+                await asyncio.to_thread(push_to_orchestrator, sig)
             except Exception as e:
                 logging.error(f"[SIGNAL_DISPATCH_ERR] Failed to dispatch signal for {sig['symbol']}: {e}")
 def execute_historical_backfill(watchlist: list):
@@ -2634,7 +2654,7 @@ async def _run_mt5_event_loop(watchlist: list, last_run_hour: int, current_equit
                     _IS_STARTUP_OR_SHOCK = False
 
                 await process_matrix_parallel(watchlist, force_refresh=True)
-                _pre_scan_watchlist(watchlist)
+                await _pre_scan_watchlist(watchlist)
 
                 # Update loop states
                 last_run_hour = datetime.now().hour

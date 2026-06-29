@@ -9,16 +9,19 @@ import sentinel_slow_loop
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [TEST] %(message)s')
 
-def test_single_cycle():
+import asyncio
+
+async def test_single_cycle():
+    # Note: MT5 initialization might fail in non-Windows environments
     if not mt5.initialize():
         print("MT5 Init Failed")
         return
 
     symbol = "EURUSD"
     print(f"\n--- TRIGGERING ORACLE AUDIT FOR {symbol} ---")
-    sentinel_slow_loop.update_slow_oracles(symbol)
+    await sentinel_slow_loop.update_slow_oracles(symbol)
     print("--- AUDIT COMPLETE ---\n")
     mt5.shutdown()
 
 if __name__ == "__main__":
-    test_single_cycle()
+    asyncio.run(test_single_cycle())
