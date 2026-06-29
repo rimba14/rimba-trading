@@ -56,6 +56,9 @@ class FailoverReason(enum.Enum):
     # Catch-all
     unknown = "unknown"                  # Unclassifiable — retry with backoff
 
+    # Local validation
+    validation_error = "validation_error"  # ValueError, TypeError (programming bugs)
+
 
 # ── Classification result ───────────────────────────────────────────────
 
@@ -327,6 +330,19 @@ def classify_api_error(
         }
         defaults.update(overrides)
         return ClassifiedError(**defaults)
+
+    # ── 0. Local validation errors (programming bugs) ───────────────
+
+    # ValueError and TypeError are typically programming bugs in the agent
+    # or tool orchestration logic. They are non-retryable but we try
+    # fallback in case a different provider/model combo avoids the path.
+    # UnicodeEncodeError is excluded as it has its own recovery flow.
+    if isinstance(error, (ValueError, TypeError)) and not isinstance(error, UnicodeEncodeError):
+        return _result(
+            FailoverReason.validation_error,
+            retryable=False,
+            should_fallback=True,
+        )
 
     # ── 1. Provider-specific patterns (highest priority) ────────────
 
