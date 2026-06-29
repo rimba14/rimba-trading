@@ -113,7 +113,7 @@ def trigger_background_retraining(reason: str):
 
 
 
-def _pre_scan_watchlist(watchlist: list):
+async def _pre_scan_watchlist(watchlist: list):
     """
     Directive 3: Global Pre-Scan for Market Neutralization.
     Calculates relative performance ranks across the entire watchlist.
@@ -138,7 +138,7 @@ def _pre_scan_watchlist(watchlist: list):
                 rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M15, 0, 96)
                 if rates is not None and len(rates) > 0:
                     break
-                time.sleep(1.0)
+                await asyncio.sleep(1.0)
 
             if rates is None or len(rates) == 0:
                 err = mt5.last_error()
@@ -1040,7 +1040,7 @@ def push_to_orchestrator(payload: Dict[str, Any]):
         logging.error(f"[COGNITION_ROUTE] [FAIL] Error handling HITL staging logic: {e}")
 
 # -- Main Oracle Update --------------------------------------------------------
-def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
+async def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
     global _MODEL_DRIFT_HALT, _OFFICIAL_REGIME, _WASSERSTEIN_HISTORY, _LAST_UPDATE
     if _MODEL_DRIFT_HALT:
         logging.critical(f"[CRITICAL MODEL DRIFT] Autonomous trading is HALTED due to model mode collapse.")
@@ -1059,7 +1059,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
     
     if HALT_PATH.exists():
         logging.critical("[MACRO_HALT] Global suspension active. Sleeping 60 s.")
-        time.sleep(60)
+        await asyncio.sleep(60)
         return None
 
     try:
@@ -1083,7 +1083,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
     if not force_refresh and _check_staleness(symbol):
         logging.info(f"[{symbol}] Previous signal is stale. Curing via fresh oracle update...")
 
-    time.sleep(random.uniform(0.05, 0.3))
+    await asyncio.sleep(random.uniform(0.05, 0.3))
 
     df_m15 = df_ta = df_ml = None
     latest_swing = None # v27.0: Store swing alpha features for Heuristic Override
@@ -1123,7 +1123,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
             df_m15 = sigproc.get_tick_dataframe(symbol, 2100)
             if df_m15 is not None and len(df_m15) >= 512:
                 break
-            time.sleep(1.0)
+            await asyncio.sleep(1.0)
 
         if df_m15 is None or len(df_m15) < 512:
             # Directive 2: M1 OHLCV Anti-Starvation Fallback
@@ -2252,8 +2252,8 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
                 }, f, indent=4)
             logging.critical(f"[SRE_HALT] FATAL ERROR DETECTED. Ticket dispatched: {diag_file.name}")
 
-def update_slow_oracles(symbol: str, force_refresh: bool = False):
-    prep = fetch_and_calculate_raw_features(symbol, force_refresh)
+async def update_slow_oracles(symbol: str, force_refresh: bool = False):
+    prep = await fetch_and_calculate_raw_features(symbol, force_refresh)
     if prep is not None:
         run_inference_for_symbol(symbol, prep)
 
@@ -2284,17 +2284,16 @@ async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
     max_workers = 5 
     
     # Pre-Scan the entire watchlist before processing batches
-    _pre_scan_watchlist(watchlist)
+    await _pre_scan_watchlist(watchlist)
     
     # Stage 1: Fetch historical data & Calculate raw features (Parallel, asset-by-asset)
     logging.info(f"[ALPHA_FACTORY] Stage 1: Fetching data and calculating raw features...")
     prep_results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        tasks = [loop.run_in_executor(ex, fetch_and_calculate_raw_features, s, force_refresh) for s in watchlist]
-        results = await asyncio.gather(*tasks)
-        for s, res in zip(watchlist, results):
-            if res is not None:
-                prep_results[s] = res
+    tasks = [fetch_and_calculate_raw_features(s, force_refresh) for s in watchlist]
+    results = await asyncio.gather(*tasks)
+    for s, res in zip(watchlist, results):
+        if res is not None:
+            prep_results[s] = res
 
     # Stage 2: Combine all assets into a single unified 2D DataFrame matrix at time t, and run CS_Rank
     logging.info(f"[ALPHA_FACTORY] Stage 2: Performing CS_Rank Matrix Freeze across {len(prep_results)} active assets...")
@@ -2634,7 +2633,7 @@ async def _run_mt5_event_loop(watchlist: list, last_run_hour: int, current_equit
                     _IS_STARTUP_OR_SHOCK = False
 
                 await process_matrix_parallel(watchlist, force_refresh=True)
-                _pre_scan_watchlist(watchlist)
+                await _pre_scan_watchlist(watchlist)
 
                 # Update loop states
                 last_run_hour = datetime.now().hour

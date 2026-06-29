@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import os
 import logging
@@ -16,7 +17,7 @@ def test_single_cycle():
 
     symbol = "EURUSD"
     print(f"\n--- TRIGGERING ORACLE AUDIT FOR {symbol} ---")
-    sentinel_slow_loop.update_slow_oracles(symbol)
+    asyncio.run(sentinel_slow_loop.update_slow_oracles(symbol))
     print("--- AUDIT COMPLETE ---\n")
     mt5.shutdown()
 
