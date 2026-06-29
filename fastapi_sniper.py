@@ -11,6 +11,7 @@ import json
 import math
 import time
 import asyncio
+import threading
 import logging
 import sys
 import io
@@ -170,13 +171,34 @@ async def verify_api_key(x_api_key: Optional[str] = Header(None)):
         logger.critical(f"[SECURITY BREACH] Invalid API Key attempt from header.")
         raise HTTPException(status_code=403, detail="Forbidden: Invalid API Key")
 
-def load_risk_config() -> dict:
+_IO_CACHE = {}
+_IO_CACHE_LOCK = threading.Lock()
+
+def _load_json_with_cache(filepath: str, ttl: float = 5.0) -> dict:
+    """Thread-safe JSON loader with TTL caching to minimize blocking I/O."""
+    global _IO_CACHE
+    now = time.time()
+
+    with _IO_CACHE_LOCK:
+        if filepath in _IO_CACHE:
+            cached_data, timestamp = _IO_CACHE[filepath]
+            if now - timestamp < ttl:
+                return cached_data
+
     try:
-        with open("dynamic_risk_params.json", "r", encoding="utf-8") as fh:
-            return json.load(fh)
+        if not os.path.exists(filepath):
+            return {}
+        with open(filepath, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        with _IO_CACHE_LOCK:
+            _IO_CACHE[filepath] = (data, now)
+        return data
     except Exception as e:
-        logger.warning(f"[CONFIG_ERR] {e}")
+        logger.warning(f"[IO_CACHE_ERR] Failed to load {filepath}: {e}")
         return {}
+
+def load_risk_config() -> dict:
+    return _load_json_with_cache("dynamic_risk_params.json")
 
 # Directive 1 & 2: Level 14 SRE Refactoring - Native MT5 Ledger Amnesia Lock
 from datetime import timedelta
@@ -561,7 +583,7 @@ async def execute_trade_endpoint(signal: TradeSignal, request: Request):
 
     # v30.50-CADES Health Size Multiplier Check
     try:
-        config = load_risk_config()
+        config = await asyncio.to_thread(load_risk_config)
         health_mult = config.get("health_size_multiplier", 1.0)
         if health_mult <= 0.0:
             logger.critical(f"[{signal.symbol}] execute_trade_endpoint BLOCKED: health_size_multiplier is {health_mult} (SRE EXEC FREEZE)")
@@ -1380,12 +1402,11 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
     edge_decay_mult = 1.0
     state_file = "oracle_cache/edge_decay_state.json"
     try:
-        if not os.path.exists(state_file):
-            logger.warning(f"[DECAY_SRE_WARN] Telemetry cache {state_file} is missing! Enforcing conservative fallback (0.5x risk scaling).")
+        state_data = _load_json_with_cache(state_file)
+        if not state_data:
+            logger.warning(f"[DECAY_SRE_WARN] Telemetry cache {state_file} is missing or corrupt! Enforcing conservative fallback (0.5x risk scaling).")
             edge_decay_mult = 0.5
         else:
-            with open(state_file, "r", encoding="utf-8") as fh:
-                state_data = json.load(fh)
             global_status = state_data.get("global_status", "NORMAL")
             if global_status == "SOFT_BREACH":
                 logger.warning(f"[{symbol}] SOFT_BREACH detected in SRE Edge Decay Sentinel. Scaling down position size by 0.5x.")
@@ -1394,7 +1415,7 @@ def calculate_kelly_lot(symbol, conviction, acc=None):
                 logger.critical(f"[{symbol}] HARD_BREACH detected in SRE Edge Decay Sentinel. Freezing execution.")
                 return 0.0
     except Exception as e:
-        logger.warning(f"[DECAY_SRE_WARN] Telemetry cache {state_file} could not be read or is corrupted ({e})! Enforcing conservative fallback (0.5x risk scaling).")
+        logger.warning(f"[DECAY_SRE_WARN] Unexpected error in Edge Decay Sentinel hook: {e}. Enforcing conservative fallback (0.5x risk scaling).")
         edge_decay_mult = 0.5
 
     lot = lot * edge_decay_mult
