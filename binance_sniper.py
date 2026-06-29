@@ -1,7 +1,6 @@
 import os
-import asyncio
 import logging
-from fastapi import FastAPI, HTTPException, Request, Header, Depends
+from fastapi import FastAPI, HTTPException, Header, Depends
 from pydantic import BaseModel
 from typing import Optional
 import ccxt.async_support as ccxt_async
