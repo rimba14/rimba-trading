@@ -113,7 +113,7 @@ def trigger_background_retraining(reason: str):
 
 
 
-def _pre_scan_watchlist(watchlist: list):
+async def _pre_scan_watchlist(watchlist: list):
     """
     Directive 3: Global Pre-Scan for Market Neutralization.
     Calculates relative performance ranks across the entire watchlist.
@@ -157,7 +157,7 @@ def _pre_scan_watchlist(watchlist: list):
             logging.warning(f"[ALPHA_FACTORY] Pre-scan failed for {symbol}: {e}")
             metrics[symbol] = 0.0
             
-    _GLOBAL_CS_RANKS = feat_eng.compute_cross_sectional_ranks(metrics)
+    _GLOBAL_CS_RANKS = await asyncio.to_thread(feat_eng.compute_cross_sectional_ranks, metrics)
     logging.info(f"[ALPHA_FACTORY] Cross-Sectional Ranks computed for {len(_GLOBAL_CS_RANKS)} symbols.")
 
 
@@ -1040,7 +1040,7 @@ def push_to_orchestrator(payload: Dict[str, Any]):
         logging.error(f"[COGNITION_ROUTE] [FAIL] Error handling HITL staging logic: {e}")
 
 # -- Main Oracle Update --------------------------------------------------------
-def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
+async def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
     global _MODEL_DRIFT_HALT, _OFFICIAL_REGIME, _WASSERSTEIN_HISTORY, _LAST_UPDATE
     if _MODEL_DRIFT_HALT:
         logging.critical(f"[CRITICAL MODEL DRIFT] Autonomous trading is HALTED due to model mode collapse.")
@@ -1059,7 +1059,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
     
     if HALT_PATH.exists():
         logging.critical("[MACRO_HALT] Global suspension active. Sleeping 60 s.")
-        time.sleep(60)
+        await asyncio.sleep(60)
         return None
 
     try:
@@ -1069,7 +1069,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
                 m_state = copy.deepcopy(json.load(f))
                 if m_state.get("black_swan_risk", 0.0) > 0.85:
                     logging.critical(f"[BLACK_SWAN_OVERRIDE] Risk={m_state['black_swan_risk']:.2f} > 0.85. Forcing Conviction to 0.0 and LIQUIDATING ALL.")
-                    push_to_orchestrator({
+                    await asyncio.to_thread(push_to_orchestrator, {
                         "symbol": "ALL",
                         "direction": "LIQUIDATE",
                         "conviction": 0.0,
@@ -1080,22 +1080,22 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
     except Exception as e:
         logging.warning(f"[MACRO_STATE] Failed to check black swan risk: {e}")
 
-    if not force_refresh and _check_staleness(symbol):
+    if not force_refresh and await asyncio.to_thread(_check_staleness, symbol):
         logging.info(f"[{symbol}] Previous signal is stale. Curing via fresh oracle update...")
 
-    time.sleep(random.uniform(0.05, 0.3))
+    await asyncio.sleep(random.uniform(0.05, 0.3))
 
     df_m15 = df_ta = df_ml = None
     latest_swing = None # v27.0: Store swing alpha features for Heuristic Override
     df_h1 = df_h4 = swing_alpha = None
     try:
         logging.info(f"[{symbol}] Updating high-resolution oracles (v21.0)...")
-        mt5.symbol_select(symbol, True)
+        await asyncio.to_thread(mt5.symbol_select, symbol, True)
         try:
             from feature_engineering import ingest_mtf_ohlcv, compute_swing_alpha
-            df_h1, df_h4 = ingest_mtf_ohlcv(symbol)
+            df_h1, df_h4 = await asyncio.to_thread(ingest_mtf_ohlcv, symbol)
             if df_h1 is not None and len(df_h1) >= 50:
-                swing_alpha = compute_swing_alpha(df_h1, df_h4, symbol=symbol)
+                swing_alpha = await asyncio.to_thread(compute_swing_alpha, df_h1, df_h4, symbol=symbol)
                 latest_swing = swing_alpha.iloc[-1]
                 logging.info(
                     f"[v27.0 SWING ALPHA] {symbol} | "
@@ -1143,7 +1143,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
 
             try:
                 # Directive 1: Increase lookback by 100 (from 750 to 850)
-                rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, 850)
+                rates = await asyncio.to_thread(mt5.copy_rates_from_pos, symbol, mt5.TIMEFRAME_M1, 0, 850)
                 if rates is not None and len(rates) >= 512:
                     df_m15 = pd.DataFrame(rates)
                     df_m15['time'] = pd.to_datetime(df_m15['time'], unit='s')
@@ -1226,13 +1226,14 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
             # STL price decomposition to target ML inputs at seasonality component (S_t)
             series = df_ta[col].values
             try:
-                res = STL(series, period=24, robust=True).fit()
+                stl_obj = STL(series, period=24, robust=True)
+                res = await asyncio.to_thread(stl_obj.fit)
                 s_t = res.seasonal
             except Exception as stl_err:
                 logging.warning(f"STL decomposition failed for {col}: {stl_err}. Falling back to raw series.")
                 s_t = series
 
-            opt_d, fd = optimize_fracdiff_d(s_t)
+            opt_d, fd = await asyncio.to_thread(optimize_fracdiff_d, s_t)
             pad = len(df_ta) - len(fd)
             
             # Audit Z-score bounds clipping on final row (Rule 2.1)
@@ -2252,10 +2253,10 @@ def run_inference_for_symbol(symbol: str, prep_data: dict):
                 }, f, indent=4)
             logging.critical(f"[SRE_HALT] FATAL ERROR DETECTED. Ticket dispatched: {diag_file.name}")
 
-def update_slow_oracles(symbol: str, force_refresh: bool = False):
-    prep = fetch_and_calculate_raw_features(symbol, force_refresh)
+async def update_slow_oracles(symbol: str, force_refresh: bool = False):
+    prep = await fetch_and_calculate_raw_features(symbol, force_refresh)
     if prep is not None:
-        run_inference_for_symbol(symbol, prep)
+        await asyncio.to_thread(run_inference_for_symbol, symbol, prep)
 
 async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
     global _CYCLE_P_SCORES, _CYCLE_PENDING_SIGNALS, _VRP_SPREAD
@@ -2264,7 +2265,7 @@ async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
     # Directive 1: Calculate VRP Macro Filter
     try:
         from feature_engineering import calculate_vrp_spread
-        _VRP_SPREAD = calculate_vrp_spread()
+        _VRP_SPREAD = await asyncio.to_thread(calculate_vrp_spread)
         logging.info(f"[VRP_FILTER] Calculated macro VRP_Spread = {_VRP_SPREAD:.4f}")
     except Exception as e:
         _VRP_SPREAD = 0.0
@@ -2280,21 +2281,24 @@ async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
             if not chunk: break
             yield chunk
 
-    loop = asyncio.get_event_loop()
     max_workers = 5 
     
     # Pre-Scan the entire watchlist before processing batches
-    _pre_scan_watchlist(watchlist)
+    await _pre_scan_watchlist(watchlist)
     
     # Stage 1: Fetch historical data & Calculate raw features (Parallel, asset-by-asset)
     logging.info(f"[ALPHA_FACTORY] Stage 1: Fetching data and calculating raw features...")
     prep_results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        tasks = [loop.run_in_executor(ex, fetch_and_calculate_raw_features, s, force_refresh) for s in watchlist]
-        results = await asyncio.gather(*tasks)
-        for s, res in zip(watchlist, results):
-            if res is not None:
-                prep_results[s] = res
+    sem = asyncio.Semaphore(max_workers)
+    async def sem_fetch(s):
+        async with sem:
+            return await fetch_and_calculate_raw_features(s, force_refresh)
+
+    tasks = [sem_fetch(s) for s in watchlist]
+    results = await asyncio.gather(*tasks)
+    for s, res in zip(watchlist, results):
+        if res is not None:
+            prep_results[s] = res
 
     # Stage 2: Combine all assets into a single unified 2D DataFrame matrix at time t, and run CS_Rank
     logging.info(f"[ALPHA_FACTORY] Stage 2: Performing CS_Rank Matrix Freeze across {len(prep_results)} active assets...")
@@ -2338,17 +2342,16 @@ async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
 
     # Stage 3: Pass perfectly standardized features into micro-batch inference loops
     logging.info(f"[ALPHA_FACTORY] Stage 3: Executing Micro-Batch Inference loops...")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        batch_idx = 1
-        for batch in chunked(watchlist, 10):
-            logging.info(f"[MICRO-BATCH] Processing batch {batch_idx} ({len(batch)} assets)...")
-            active_batch = [s for s in batch if s in prep_results]
-            tasks = [loop.run_in_executor(ex, run_inference_for_symbol, s, prep_results[s]) for s in active_batch]
-            await asyncio.gather(*tasks)
-            gc.collect()
-            if len(batch) == 10:
-                await asyncio.sleep(0.5)
-            batch_idx += 1
+    batch_idx = 1
+    for batch in chunked(watchlist, 10):
+        logging.info(f"[MICRO-BATCH] Processing batch {batch_idx} ({len(batch)} assets)...")
+        active_batch = [s for s in batch if s in prep_results]
+        tasks = [asyncio.to_thread(run_inference_for_symbol, s, prep_results[s]) for s in active_batch]
+        await asyncio.gather(*tasks)
+        gc.collect()
+        if len(batch) == 10:
+            await asyncio.sleep(0.5)
+        batch_idx += 1
         with _CYCLE_LOCK:
             filtered_sigs = []
             for sig in _CYCLE_PENDING_SIGNALS:
@@ -2610,19 +2613,19 @@ async def _run_mt5_event_loop(watchlist: list, last_run_hour: int, current_equit
             
             try:
                 import write_runtime_context
-                write_runtime_context.generate_context_snapshot()
+                await asyncio.to_thread(write_runtime_context.generate_context_snapshot)
             except Exception as e:
                 logging.error(f"[HARNESS] Failed to generate runtime context snapshot: {e}")
 
-            trigger, reason = should_trigger_evaluation(watchlist, last_run_hour)
+            trigger, reason = await asyncio.to_thread(should_trigger_evaluation, watchlist, last_run_hour)
 
             # Post-exit / Equity change check
-            acc = mt5.account_info()
+            acc = await asyncio.to_thread(mt5.account_info)
             new_equity = acc.equity if acc else current_equity
             if abs(new_equity - current_equity) > getattr(cfg, 'ROUTER_EQUITY_UPDATE_THRESHOLD', 50.0):
                 logging.info(f"[ROUTER] Equity changed from {current_equity} to {new_equity}. Re-evaluating universe...")
                 current_equity = new_equity
-                watchlist = router.compute_eligible_universe(current_equity, _LAST_CYCLE_ATRs)
+                watchlist = await asyncio.to_thread(router.compute_eligible_universe, current_equity, _LAST_CYCLE_ATRs)
                 trigger = True
                 reason = "EQUITY_CHANGE"
 
@@ -2641,10 +2644,10 @@ async def _run_mt5_event_loop(watchlist: list, last_run_hour: int, current_equit
                 _IS_STARTUP_OR_SHOCK = False
 
                 # --- CONSTRAINT 4: EVENT-DRIVEN PARITY ARCHITECTURE ---
-                _update_cycle_metrics(watchlist)
+                await asyncio.to_thread(_update_cycle_metrics, watchlist)
                 
                 # --- CADES CONVICTION DASHBOARD COMPILER ---
-                compile_cades_state(watchlist)
+                await asyncio.to_thread(compile_cades_state, watchlist)
 
         except Exception as e:
             logging.error(f"[HEARTBEAT_ERROR] {e}")
