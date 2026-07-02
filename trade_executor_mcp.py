@@ -205,12 +205,8 @@ def execute_trade(symbol, conviction, hmm_regime):
         #     limit_price = price - pullback if direction == mt5.ORDER_TYPE_BUY else price + pullback
         #     limit_type = mt5.ORDER_TYPE_BUY_LIMIT if direction == mt5.ORDER_TYPE_BUY else mt5.ORDER_TYPE_SELL_LIMIT
         #     
-        #     # Independent SL & TP for each limit
         #     limit_sl = limit_price - sl_distance if direction == mt5.ORDER_TYPE_BUY else limit_price + sl_distance
         #     limit_tp = 0.0
-        #     if is_crypto:
-        #         limit_tp = limit_price + tp_dist if direction == mt5.ORDER_TYPE_BUY else limit_price - tp_dist
-        #     
         #     limit_request = {
         #         "action": mt5.TRADE_ACTION_PENDING,
         #         "symbol": symbol,
