@@ -124,3 +124,22 @@ def test_naked_sweep_caching():
         assert kwargs['info'] == mock_info
         assert kwargs['tick'] == mock_tick
         assert kwargs['d1_atr'] == 0.0050
+
+
+def test_get_atr_multipliers_regimes():
+    # Test neutral, bull, and bear regimes including casing
+    for state in ["NEUTRAL", "RANGING", "CHOPPY", "RANGE", "CHOP", "neutral", "ranging", "choppy", "range", "chop"]:
+        sl, tp = pm.get_atr_multipliers("EURUSD", state)
+        # Forex default base sl is 6.0 and tp is 12.0
+        assert sl == 6.0
+        assert tp == 12.0
+
+    # Test BULL regime (sl * 0.85, tp * 1.15)
+    sl_bull, tp_bull = pm.get_atr_multipliers("EURUSD", "BULL")
+    assert pytest.approx(sl_bull) == 6.0 * 0.85
+    assert pytest.approx(tp_bull) == 12.0 * 1.15
+
+    # Test BEAR regime (sl * 1.15, tp * 0.85)
+    sl_bear, tp_bear = pm.get_atr_multipliers("EURUSD", "bear")
+    assert pytest.approx(sl_bear) == 6.0 * 1.15
+    assert pytest.approx(tp_bear) == 12.0 * 0.85
