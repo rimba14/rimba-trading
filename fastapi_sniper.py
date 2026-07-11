@@ -1746,7 +1746,8 @@ async def perform_mt5_trade(symbol, direction, lot, conviction, vpin=0.0, alpha_
 
         # Directive 1: CADES Conviction-Scaled TP & Structural SL (v23.14 Architecture)
         # Fix: Unify ATR logic across Sizing, SL, and TP strictly to D1 Structural ATR.
-        structural_atr = calculate_structural_atr_d1(symbol, period=14)
+        current_atr = calculate_structural_atr_d1(symbol, period=14)
+        structural_atr = current_atr
         
         # 1. Server-Side Hard Anchor (Institutional Risk Topology)
         # v30.98: Use asset-class multiplier from get_structural_multiplier (6.0 for forex)
