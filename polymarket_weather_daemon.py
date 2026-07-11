@@ -10,13 +10,27 @@ from NASA_POLYMARKET.execution_logic import PolyExecutionAgent
 load_dotenv("C:/Sentinel_Project/NASA_POLYMARKET/.env")
 
 class WeatherTradingDaemon:
-    def __init__(self):
+    def __init__(self, yes_token=None, no_token=None):
         self.oracle = WeatherOracle()
         self.executor = PolyExecutionAgent()
         self.target_market_query = "Will it rain in London"
         self.current_state = "MONITORING_NO"
-        self.yes_token = "23786009861607578610475312618266374029318959786171125842374617965138445997993"
-        self.no_token = "62530727860581457834398358673645663391163983593057696005239032071194110663396"
+
+        # Priority: constructor arguments > environment variables
+        self.yes_token = yes_token or os.getenv("POLYMARKET_WEATHER_YES_TOKEN")
+        self.no_token = no_token or os.getenv("POLYMARKET_WEATHER_NO_TOKEN")
+
+        if not self.yes_token or not self.no_token:
+            # Try dynamic discovery
+            print("[DAEMON] Tokens not fully specified. Attempting dynamic discovery...")
+            discovered = self.discover_target_market()
+            if not discovered or not self.yes_token or not self.no_token:
+                raise ValueError(
+                    "Polymarket weather tokens are not configured! Please provide yes_token and no_token "
+                    "as constructor arguments, via POLYMARKET_WEATHER_YES_TOKEN and POLYMARKET_WEATHER_NO_TOKEN "
+                    "environment variables, or ensure a matching active market is discoverable."
+                )
+
         self.amount_usd = 5.0 # Polymarket enforces a 5-token minimum size constraint
         
     def discover_target_market(self):
