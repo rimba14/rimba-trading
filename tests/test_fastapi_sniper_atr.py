@@ -3,13 +3,24 @@ from unittest import mock
 import math
 
 # Mocking MetaTrader5 before importing fastapi_sniper
-mock_mt5 = mock.Mock()
-sys.modules["MetaTrader5"] = mock_mt5
+if "MetaTrader5" in sys.modules:
+    mock_mt5 = sys.modules["MetaTrader5"]
+else:
+    mock_mt5 = mock.Mock()
+    sys.modules["MetaTrader5"] = mock_mt5
 
 # Mock agents.risk_agent
-mock_risk_agent = mock.Mock()
-sys.modules["agents"] = mock.Mock()
-sys.modules["agents.risk_agent"] = mock_risk_agent
+if "agents" in sys.modules:
+    mock_agents = sys.modules["agents"]
+else:
+    mock_agents = mock.Mock()
+    sys.modules["agents"] = mock_agents
+
+if "agents.risk_agent" in sys.modules:
+    mock_risk_agent = sys.modules["agents.risk_agent"]
+else:
+    mock_risk_agent = mock.Mock()
+    sys.modules["agents.risk_agent"] = mock_risk_agent
 
 import fastapi_sniper
 
