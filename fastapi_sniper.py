@@ -1540,12 +1540,11 @@ def calculate_atr_and_swing(symbol: str, direction: str, lookback: int = 20) -> 
     low = rates['low']
     close = rates['close']
     
-    tr = np.zeros(lookback)
-    for i in range(lookback):
-        h_l = high[i+1] - low[i+1]
-        h_pc = abs(high[i+1] - close[i])
-        l_pc = abs(low[i+1] - close[i])
-        tr[i] = max(h_l, h_pc, l_pc)
+    tr = np.maximum.reduce([
+        high[1:lookback+1] - low[1:lookback+1],
+        np.abs(high[1:lookback+1] - close[:lookback]),
+        np.abs(low[1:lookback+1] - close[:lookback])
+    ])
     current_atr = float(np.mean(tr))
     
     tick = mt5.symbol_info_tick(symbol)
