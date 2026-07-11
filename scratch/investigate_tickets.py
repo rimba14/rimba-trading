@@ -15,19 +15,22 @@ def investigate():
         
         deals = mt5.history_deals_get(from_date, to_date)
         
-        if deals:
-            # FIX 2: Safer DataFrame instantiation for MT5 tuples
-            df = pd.DataFrame(list(deals), columns=deals[0]._asdict().keys())
-            df['time'] = pd.to_datetime(df['time'], unit='s')
-            
-            for t in tickets:
-                res = df[(df['ticket'] == t) | (df['position_id'] == t) | (df['order'] == t)]
-                if not res.empty:
-                    print(f"\n--- Matches for {t} in Deals ---")
-                    cols = [c for c in ['time', 'symbol', 'ticket', 'order', 'type', 'entry', 'price', 'volume', 'profit', 'comment', 'position_id'] if c in df.columns]
-                    print(res[cols].to_string())
-                else:
-                    print(f"No MT5 deals match {t} in the last 7 days.")
+        if deals is not None:
+            if len(deals) > 0:
+                # FIX 2: Safer DataFrame instantiation for MT5 tuples
+                df = pd.DataFrame(list(deals), columns=deals[0]._asdict().keys())
+                df['time'] = pd.to_datetime(df['time'], unit='s')
+
+                for t in tickets:
+                    res = df[(df['ticket'] == t) | (df['position_id'] == t) | (df['order'] == t)]
+                    if not res.empty:
+                        print(f"\n--- Matches for {t} in Deals ---")
+                        cols = [c for c in ['time', 'symbol', 'ticket', 'order', 'type', 'entry', 'price', 'volume', 'profit', 'comment', 'position_id'] if c in df.columns]
+                        print(res[cols].to_string())
+                    else:
+                        print(f"No MT5 deals match {t} in the last 7 days.")
+            else:
+                print("No deals found in the specified range.")
         else:
             # FIX 3: Catch and expose silent MT5 API failures
             error = mt5.last_error()
