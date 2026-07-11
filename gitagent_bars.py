@@ -58,7 +58,15 @@ class InformationBarStreamer:
                     
                     dollar_value = price * volume
                     self.tallies[symbol] += dollar_value
-                    self.buffers[symbol].append(list(tick)) # Convert to list to avoid structured array issues in DataFrame
+
+                    # Ensure we write back the corrected volume so subsequent DataFrames
+                    # constructed from buffers have valid non-zero volumes.
+                    tick_list = list(tick)
+                    if tick_list[7] <= 0:
+                        tick_list[7] = volume
+                    if tick_list[4] <= 0:
+                        tick_list[4] = volume
+                    self.buffers[symbol].append(tick_list)
                     
                     if self.tallies[symbol] >= self.threshold:
                         logging.info(f"[BARS] {symbol}: Threshold Reached (${self.tallies[symbol]:,.0f} >= ${self.threshold:,.0f}). Yielding Bar.")
@@ -85,6 +93,11 @@ class InformationBarStreamer:
         # Use bid for prices in Forex, last for others
         price_col = 'last' if (df['last'] > 0).any() else 'bid'
         
+        # Secondary defensive check to guard against dividing by zero or breaking downstream calculations
+        real_volume = float(df['real_volume'].sum())
+        if real_volume <= 0:
+            real_volume = float(len(df)) if len(df) > 0 else 1.0
+
         bar = {
             "symbol": symbol,
             "time": pd.to_datetime(df['time'].iloc[-1], unit='s'),
@@ -93,7 +106,7 @@ class InformationBarStreamer:
             "low": float(df[price_col].min()),
             "close": float(df[price_col].iloc[-1]),
             "tick_volume": int(len(df)),
-            "real_volume": float(df['real_volume'].sum()),
+            "real_volume": real_volume,
             "dollar_value": float(self.tallies[symbol]),
             "type": "DOLLAR_BAR"
         }
