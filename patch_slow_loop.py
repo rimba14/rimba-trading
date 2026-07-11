@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 
 path = Path(r"C:\Sentinel_Project\sentinel_slow_loop.py")
