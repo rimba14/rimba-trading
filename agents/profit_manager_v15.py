@@ -29,6 +29,20 @@ def get_asset_multiplier(symbol):
         return 3.0
     return 4.0
 
+def get_base_atr(symbol, lib=None):
+    """Retrieves base ATR from symbol's kronos cache."""
+    try:
+        if lib is None:
+            store = git_arctic.get_arctic()
+            lib = store['oracle_cache']
+        k_item = lib.read(f"{symbol}_kronos")
+        if k_item is not None and hasattr(k_item, 'data'):
+            k_data = k_item.data.iloc[-1]
+            return float(k_data.get('base_atr', 0.0))
+    except Exception:
+        pass
+    return 0.0
+
 def close_position(pos, reason):
     """Closes a position and logs the reason."""
     tick = mt5.symbol_info_tick(pos.symbol)
@@ -79,6 +93,60 @@ def run_profit_manager():
                 time.sleep(10)
                 continue
 
+            orders = mt5.orders_get()
+
+            # Batch fetch cache data for all unique active symbols to optimize database performance
+            symbols = set()
+            for pos in positions:
+                if pos.magic == MAGIC_NUMBER:
+                    symbols.add(pos.symbol)
+            if orders:
+                for o in orders:
+                    if o.magic == 142 and o.type in [mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_SELL_LIMIT]:
+                        symbols.add(o.symbol)
+
+            cache_data = {}
+            if symbols:
+                keys = []
+                for sym in symbols:
+                    keys.append(f"{sym}_kronos")
+                    keys.append(f"{sym}_hmm")
+
+                key_to_item = {}
+                batch_success = False
+                try:
+                    batch_res = lib.read_batch(keys)
+                    for k, res in zip(keys, batch_res):
+                        if res is not None and hasattr(res, 'data'):
+                            key_to_item[k] = res
+                    batch_success = True
+                except Exception as e:
+                    logger.warning(f"Batch cache read failed: {e}. Falling back to sequential reads.")
+
+                if not batch_success:
+                    for k in keys:
+                        try:
+                            res = lib.read(k)
+                            if res is not None and hasattr(res, 'data'):
+                                key_to_item[k] = res
+                        except Exception:
+                            pass
+
+                for sym in symbols:
+                    k_item = key_to_item.get(f"{sym}_kronos")
+                    h_item = key_to_item.get(f"{sym}_hmm")
+                    if k_item is not None and h_item is not None:
+                        try:
+                            k_data = k_item.data.iloc[-1]
+                            h_data = h_item.data.iloc[-1]
+                            cache_data[sym] = {
+                                "kronos_conviction": float(k_data.get('kronos_prob', 0.5)),
+                                "hmm_state": str(h_data.get('state', 'RANGE')),
+                                "base_atr": float(k_data.get('base_atr', 0.0))
+                            }
+                        except Exception as e:
+                            logger.warning(f"Error parsing cache data for {sym}: {e}")
+
             for pos in positions:
                 if pos.magic != MAGIC_NUMBER:
                     continue
@@ -86,20 +154,14 @@ def run_profit_manager():
                 symbol = pos.symbol
                 
                 # 1. Fetch Cache Data
-                try:
-                    k_item = lib.read(f"{symbol}_kronos")
-                    h_item = lib.read(f"{symbol}_hmm")
-                    if not k_item or not h_item: continue
-                    
-                    k_data = k_item.data.iloc[-1]
-                    h_data = h_item.data.iloc[-1]
-                    
-                    kronos_conviction = float(k_data.get('kronos_prob', 0.5))
-                    hmm_state = str(h_data.get('state', 'RANGE'))
-                    base_atr = float(k_data.get('base_atr', 0.0))
-                except Exception as e:
-                    logger.warning(f"Cache read error for {symbol}: {e}")
+                if symbol not in cache_data:
+                    logger.warning(f"Cache data missing or invalid for {symbol}")
                     continue
+
+                sym_cache = cache_data[symbol]
+                kronos_conviction = sym_cache["kronos_conviction"]
+                hmm_state = sym_cache["hmm_state"]
+                base_atr = sym_cache["base_atr"]
 
                 # 2. Virtual Exit: Regime Inversion
                 if pos.type == mt5.ORDER_TYPE_BUY and hmm_state == 'BEAR':
@@ -208,7 +270,10 @@ def run_profit_manager():
                         continue
                     
                     symbol = o.symbol
-                    base_atr = get_base_atr(symbol)
+                    if symbol in cache_data:
+                        base_atr = cache_data[symbol]["base_atr"]
+                    else:
+                        base_atr = get_base_atr(symbol, lib)
                     if base_atr == 0: continue
                     
                     multiplier = get_asset_multiplier(symbol)
