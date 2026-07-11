@@ -167,11 +167,12 @@ def execute_trade(symbol: str, kronos_conviction: float, hmm_regime: str) -> str
         total_notional = 0
         positions = mt5.positions_get()
         if positions:
-            symbol_info_cache = {}
+            # Pre-fetch unique symbols outside the loop to prevent N+1 queries
+            unique_symbols = {p_pos.symbol for p_pos in positions}
+            symbol_info_cache = {sym: mt5.symbol_info(sym) for sym in unique_symbols}
+
             for p_pos in positions:
-                if p_pos.symbol not in symbol_info_cache:
-                    symbol_info_cache[p_pos.symbol] = mt5.symbol_info(p_pos.symbol)
-                p_info = symbol_info_cache[p_pos.symbol]
+                p_info = symbol_info_cache.get(p_pos.symbol)
                 if not p_info: continue
                 
                 # Calculate Open Risk for this position
