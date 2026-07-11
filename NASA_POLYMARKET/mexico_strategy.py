@@ -5,6 +5,18 @@ from open_meteo_adapter import OpenMeteoAdapter
 import time
 import os
 
+try:
+    from dotenv import load_dotenv
+    # Load .env file from current working directory
+    load_dotenv()
+    # Try to load from the script's directory as well
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    env_path = os.path.join(script_dir, '.env')
+    if os.path.exists(env_path):
+        load_dotenv(env_path)
+except ImportError:
+    pass
+
 class MexicoWeatherStrategy:
     """
     Implements: Buy NO at $5.5 -> Flip to YES when NOAA, AccuWeather & Open-Meteo agree.
@@ -12,8 +24,14 @@ class MexicoWeatherStrategy:
     """
     def __init__(self):
         # Market: Will the highest temperature in Mexico City be 21°C or higher on April 24?
-        self.yes_token = "34126062999425736948029384257632445347548239157449010449157184364086557615775"
-        self.no_token = "17944529757142138818442022713093530061624279168288060812506304230559869068518"
+        self.yes_token = os.getenv(
+            "MEXICO_YES_TOKEN",
+            "34126062999425736948029384257632445347548239157449010449157184364086557615775"
+        )
+        self.no_token = os.getenv(
+            "MEXICO_NO_TOKEN",
+            "17944529757142138818442022713093530061624279168288060812506304230559869068518"
+        )
         self.temp_threshold = 21.0
         
         self.noaa = NOAAMexicoAdapter()
