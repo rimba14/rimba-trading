@@ -14,6 +14,7 @@ Key design decisions:
 - Session source tagging ('cli', 'telegram', 'discord', etc.) for filtering
 """
 
+import asyncio
 import json
 import logging
 import random
@@ -1647,3 +1648,128 @@ class SessionDB:
 
         return result
 
+    # ── Asynchronous Offloading Wrappers ──
+
+    async def create_session_async(self, *args, **kwargs) -> str:
+        """Asynchronous wrapper for create_session."""
+        return await asyncio.to_thread(self.create_session, *args, **kwargs)
+
+    async def end_session_async(self, *args, **kwargs) -> None:
+        """Asynchronous wrapper for end_session."""
+        return await asyncio.to_thread(self.end_session, *args, **kwargs)
+
+    async def reopen_session_async(self, *args, **kwargs) -> None:
+        """Asynchronous wrapper for reopen_session."""
+        return await asyncio.to_thread(self.reopen_session, *args, **kwargs)
+
+    async def update_system_prompt_async(self, *args, **kwargs) -> None:
+        """Asynchronous wrapper for update_system_prompt."""
+        return await asyncio.to_thread(self.update_system_prompt, *args, **kwargs)
+
+    async def update_token_counts_async(self, *args, **kwargs) -> None:
+        """Asynchronous wrapper for update_token_counts."""
+        return await asyncio.to_thread(self.update_token_counts, *args, **kwargs)
+
+    async def ensure_session_async(self, *args, **kwargs) -> None:
+        """Asynchronous wrapper for ensure_session."""
+        return await asyncio.to_thread(self.ensure_session, *args, **kwargs)
+
+    async def get_session_async(self, *args, **kwargs) -> Optional[Dict[str, Any]]:
+        """Asynchronous wrapper for get_session."""
+        return await asyncio.to_thread(self.get_session, *args, **kwargs)
+
+    async def resolve_session_id_async(self, *args, **kwargs) -> Optional[str]:
+        """Asynchronous wrapper for resolve_session_id."""
+        return await asyncio.to_thread(self.resolve_session_id, *args, **kwargs)
+
+    async def set_session_title_async(self, *args, **kwargs) -> bool:
+        """Asynchronous wrapper for set_session_title."""
+        return await asyncio.to_thread(self.set_session_title, *args, **kwargs)
+
+    async def get_session_title_async(self, *args, **kwargs) -> Optional[str]:
+        """Asynchronous wrapper for get_session_title."""
+        return await asyncio.to_thread(self.get_session_title, *args, **kwargs)
+
+    async def get_session_by_title_async(self, *args, **kwargs) -> Optional[Dict[str, Any]]:
+        """Asynchronous wrapper for get_session_by_title."""
+        return await asyncio.to_thread(self.get_session_by_title, *args, **kwargs)
+
+    async def resolve_session_by_title_async(self, *args, **kwargs) -> Optional[str]:
+        """Asynchronous wrapper for resolve_session_by_title."""
+        return await asyncio.to_thread(self.resolve_session_by_title, *args, **kwargs)
+
+    async def get_next_title_in_lineage_async(self, *args, **kwargs) -> str:
+        """Asynchronous wrapper for get_next_title_in_lineage."""
+        return await asyncio.to_thread(self.get_next_title_in_lineage, *args, **kwargs)
+
+    async def get_compression_tip_async(self, *args, **kwargs) -> Optional[str]:
+        """Asynchronous wrapper for get_compression_tip."""
+        return await asyncio.to_thread(self.get_compression_tip, *args, **kwargs)
+
+    async def list_sessions_rich_async(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        """Asynchronous wrapper for list_sessions_rich."""
+        return await asyncio.to_thread(self.list_sessions_rich, *args, **kwargs)
+
+    async def append_message_async(self, *args, **kwargs) -> int:
+        """Asynchronous wrapper for append_message."""
+        return await asyncio.to_thread(self.append_message, *args, **kwargs)
+
+    async def get_messages_async(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        """Asynchronous wrapper for get_messages."""
+        return await asyncio.to_thread(self.get_messages, *args, **kwargs)
+
+    async def get_messages_as_conversation_async(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        """Asynchronous wrapper for get_messages_as_conversation."""
+        return await asyncio.to_thread(self.get_messages_as_conversation, *args, **kwargs)
+
+    async def search_messages_async(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        """Asynchronous wrapper for search_messages."""
+        return await asyncio.to_thread(self.search_messages, *args, **kwargs)
+
+    async def search_sessions_async(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        """Asynchronous wrapper for search_sessions."""
+        return await asyncio.to_thread(self.search_sessions, *args, **kwargs)
+
+    async def session_count_async(self, *args, **kwargs) -> int:
+        """Asynchronous wrapper for session_count."""
+        return await asyncio.to_thread(self.session_count, *args, **kwargs)
+
+    async def message_count_async(self, *args, **kwargs) -> int:
+        """Asynchronous wrapper for message_count."""
+        return await asyncio.to_thread(self.message_count, *args, **kwargs)
+
+    async def export_session_async(self, *args, **kwargs) -> Optional[Dict[str, Any]]:
+        """Asynchronous wrapper for export_session."""
+        return await asyncio.to_thread(self.export_session, *args, **kwargs)
+
+    async def export_all_async(self, *args, **kwargs) -> List[Dict[str, Any]]:
+        """Asynchronous wrapper for export_all."""
+        return await asyncio.to_thread(self.export_all, *args, **kwargs)
+
+    async def clear_messages_async(self, *args, **kwargs) -> None:
+        """Asynchronous wrapper for clear_messages."""
+        return await asyncio.to_thread(self.clear_messages, *args, **kwargs)
+
+    async def delete_session_async(self, *args, **kwargs) -> bool:
+        """Asynchronous wrapper for delete_session."""
+        return await asyncio.to_thread(self.delete_session, *args, **kwargs)
+
+    async def prune_sessions_async(self, *args, **kwargs) -> int:
+        """Asynchronous wrapper for prune_sessions."""
+        return await asyncio.to_thread(self.prune_sessions, *args, **kwargs)
+
+    async def get_meta_async(self, *args, **kwargs) -> Optional[str]:
+        """Asynchronous wrapper for get_meta."""
+        return await asyncio.to_thread(self.get_meta, *args, **kwargs)
+
+    async def set_meta_async(self, *args, **kwargs) -> None:
+        """Asynchronous wrapper for set_meta."""
+        return await asyncio.to_thread(self.set_meta, *args, **kwargs)
+
+    async def vacuum_async(self, *args, **kwargs) -> None:
+        """Asynchronous wrapper for vacuum."""
+        return await asyncio.to_thread(self.vacuum, *args, **kwargs)
+
+    async def maybe_auto_prune_and_vacuum_async(self, *args, **kwargs) -> Dict[str, Any]:
+        """Asynchronous wrapper for maybe_auto_prune_and_vacuum."""
+        return await asyncio.to_thread(self.maybe_auto_prune_and_vacuum, *args, **kwargs)
