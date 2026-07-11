@@ -12,6 +12,7 @@ sys.modules["agents"] = mock.Mock()
 sys.modules["agents.risk_agent"] = mock_risk_agent
 
 import fastapi_sniper
+fastapi_sniper.mt5 = mock_mt5
 
 def test_get_structural_multiplier():
     assert fastapi_sniper.get_structural_multiplier("EURUSD") == 6.0
