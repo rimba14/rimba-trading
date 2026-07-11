@@ -1138,11 +1138,11 @@ async def run_composite_preflight_checklist(
     # Point 11: Zero-MFE Prevention (Rule 4.1)
     retries = 5
     momentum_confirmed = False
-    tick = mt5.symbol_info_tick(symbol)
+    tick = await asyncio.to_thread(mt5.symbol_info_tick, symbol)
     ticks_count = 8 if is_index == True else 5
     if tick is not None:
         for attempt in range(retries):
-            ticks = mt5.copy_ticks_from(symbol, datetime.now(), ticks_count, mt5.COPY_TICKS_ALL)
+            ticks = await asyncio.to_thread(mt5.copy_ticks_from, symbol, datetime.now(), ticks_count, mt5.COPY_TICKS_ALL)
             if ticks is not None and len(ticks) >= ticks_count:
                 last_val = ticks[-1]['ask'] if direction == "BUY" else ticks[-1]['bid']
                 first_val = ticks[0]['ask'] if direction == "BUY" else ticks[0]['bid']
