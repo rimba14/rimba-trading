@@ -17,11 +17,9 @@ def generate_stable_pdf(src, dst):
     with open(src, 'r', encoding='utf-8') as f:
         content = f.read()
     
-    # Process lines safely
+    # Process lines safely, wrapping lines to ensure they do not exceed multi_cell width boundary.
     for line in content.split('\n'):
-        # Fix: ensure line isn't too long for multi_cell
-        # wrap(line) breaks long lines into segments based on width
-        # width=80 is conservative for Courier 10pt on 180mm width
+        # Wrap long lines into segments based on conservative width=80 for Courier 10pt on 180mm width
         segments = textwrap.wrap(line.strip(), width=80) or [""]
         for segment in segments:
             pdf.multi_cell(180, 6, segment)
