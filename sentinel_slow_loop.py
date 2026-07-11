@@ -2458,17 +2458,31 @@ def compile_cades_state(watchlist_ignored: list):
         import json
         import time
         from sentinel_config import WATCHLIST
+        try:
+            import arcticdb.exceptions as arctic_exc
+        except ImportError:
+            arctic_exc = None
         
         cades_path = r"C:\opt\sentinel\production\cades_state.json"
         tmp_path = cades_path + ".tmp"
         
+        # Batch read metas for all symbols in WATCHLIST to avoid sequential DB reads (v32.1-PERF)
+        meta_lookup = {}
+        if WATCHLIST:
+            keys = [f"{symbol}_meta" for symbol in WATCHLIST]
+            batch_res = _arctic_read_batch(keys)
+            for symbol, res in zip(WATCHLIST, batch_res):
+                is_exc = arctic_exc is not None and isinstance(res, arctic_exc.ArcticException)
+                if res is not None and not is_exc and hasattr(res, 'data'):
+                    meta_lookup[symbol] = res
+
         state_list = []
         for symbol in WATCHLIST:
             # Default to 0.5, but try to pull from active inference first
             p_score = _CYCLE_P_SCORES.get(symbol, None)
             cluster_label = _OFFICIAL_REGIME.get(symbol, "UNKNOWN")
             
-            meta_item = _arctic_read(f"{symbol}_meta")
+            meta_item = meta_lookup.get(symbol, None)
             if meta_item is not None:
                 if p_score is None or p_score == 0.5:
                     try:
@@ -2549,6 +2563,21 @@ def compile_cades_state(watchlist_ignored: list):
 def _update_cycle_metrics(watchlist: list, error_prefix: str = "UPDATE_PRICE_ERR"):
     """Update global price and ATR metrics for the given watchlist."""
     global _LAST_CYCLE_PRICES, _LAST_CYCLE_ATRs
+    try:
+        import arcticdb.exceptions as arctic_exc
+    except ImportError:
+        arctic_exc = None
+
+    # Batch read metas for all symbols in watchlist to avoid sequential DB reads (v32.1-PERF)
+    meta_lookup = {}
+    if watchlist:
+        keys = [f"{symbol}_meta" for symbol in watchlist]
+        batch_res = _arctic_read_batch(keys)
+        for symbol, res in zip(watchlist, batch_res):
+            is_exc = arctic_exc is not None and isinstance(res, arctic_exc.ArcticException)
+            if res is not None and not is_exc and hasattr(res, 'data'):
+                meta_lookup[symbol] = res
+
     for symbol in watchlist:
         try:
             tick = mt5.symbol_info_tick(symbol)
@@ -2565,7 +2594,7 @@ def _update_cycle_metrics(watchlist: list, error_prefix: str = "UPDATE_PRICE_ERR
                     "volume": tick.volume
                 }
                 # In future, route `tick_event` to standardized handlers
-            meta_item = _arctic_read(f"{symbol}_meta")
+            meta_item = meta_lookup.get(symbol, None)
             if meta_item is not None:
                 _LAST_CYCLE_ATRs[symbol] = float(meta_item.data.iloc[-1].get("atr", 0.0))
         except Exception as e:
