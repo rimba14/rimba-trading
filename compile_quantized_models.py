@@ -26,7 +26,7 @@ def compile_timesfm():
         MODEL_NAME = "google/timesfm-2.5-200m-pytorch"
         
         print(f"Loading FP32 model from {MODEL_NAME}...")
-        fp32_model = TimesFM_2p5_200M_torch.from_pretrained(MODEL_NAME)
+        fp32_model = TimesFM_2p5_200M_torch.from_pretrained(MODEL_NAME, torch_compile=False)
         
         config = ForecastConfig(
             max_context=1024,
