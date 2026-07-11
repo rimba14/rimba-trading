@@ -17,7 +17,7 @@ def investigate():
         
         if deals:
             # FIX 2: Safer DataFrame instantiation for MT5 tuples
-            df = pd.DataFrame(list(deals), columns=deals[0]._asdict().keys())
+            df = pd.DataFrame([d._asdict() for d in deals])
             df['time'] = pd.to_datetime(df['time'], unit='s')
             
             for t in tickets:
