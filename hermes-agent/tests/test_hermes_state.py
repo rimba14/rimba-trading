@@ -1,5 +1,7 @@
 """Tests for hermes_state.py — SessionDB SQLite CRUD, FTS5 search, export."""
 
+import asyncio
+import json
 import time
 import pytest
 from pathlib import Path
@@ -1966,3 +1968,76 @@ class TestSecurityFix:
         assert db._is_safe_type("TEXT\"") is False
         assert db._is_safe_type("") is False
         assert db._is_safe_type(None) is False
+
+
+class TestSessionDBAsync:
+    """Targeted unit tests for the asynchronous wrapper methods of SessionDB."""
+
+    def test_create_and_get_session_async(self, db):
+        async def _test():
+            session_id = "async_s1"
+            res = await db.create_session_async(
+                session_id=session_id,
+                source="test_async",
+                model="gpt-4o",
+                model_config={"temp": 0.7},
+            )
+            assert res == session_id
+
+            session = await db.get_session_async(session_id)
+            assert session is not None
+            assert session["id"] == session_id
+            assert session["source"] == "test_async"
+            assert session["model"] == "gpt-4o"
+            assert "temp" in json.loads(session["model_config"])
+
+        asyncio.run(_test())
+
+    def test_append_and_get_messages_async(self, db):
+        async def _test():
+            session_id = "async_s2"
+            await db.create_session_async(session_id=session_id, source="test_async")
+
+            msg_id = await db.append_message_async(
+                session_id=session_id,
+                role="user",
+                content="Hello async world",
+            )
+            assert msg_id is not None
+
+            messages = await db.get_messages_async(session_id)
+            assert len(messages) == 1
+            assert messages[0]["content"] == "Hello async world"
+
+            conversation = await db.get_messages_as_conversation_async(session_id)
+            assert len(conversation) == 1
+            assert conversation[0]["role"] == "user"
+            assert conversation[0]["content"] == "Hello async world"
+
+        asyncio.run(_test())
+
+    def test_session_titles_async(self, db):
+        async def _test():
+            session_id = "async_s3"
+            await db.create_session_async(session_id=session_id, source="test_async")
+
+            # Initially no title
+            title = await db.get_session_title_async(session_id)
+            assert title is None
+
+            # Set title
+            success = await db.set_session_title_async(session_id, "Async Workflow")
+            assert success is True
+
+            title = await db.get_session_title_async(session_id)
+            assert title == "Async Workflow"
+
+            # Resolve by title
+            resolved_id = await db.resolve_session_by_title_async("Async Workflow")
+            assert resolved_id == session_id
+
+            # Next title lineage
+            next_title = await db.get_next_title_in_lineage_async("Async Workflow")
+            assert next_title == "Async Workflow #2"
+
+        asyncio.run(_test())
