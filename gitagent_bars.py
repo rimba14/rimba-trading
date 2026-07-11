@@ -22,8 +22,8 @@ class InformationBarStreamer:
         self.last_timestamps = {}
         for s in symbols:
             tick = mt5.symbol_info_tick(s)
-            # Look back 60s (1m) from the last known tick
-            self.last_timestamps[s] = (tick.time - 60) if tick else (int(time.time()) - 60)
+            # Look back 300s (5m) from the last known tick
+            self.last_timestamps[s] = (tick.time - 300) if tick else (int(time.time()) - 300)
             
         self.last_tick_msc = {s: 0 for s in symbols}
 
