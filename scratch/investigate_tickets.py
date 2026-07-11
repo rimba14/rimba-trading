@@ -15,7 +15,11 @@ def investigate():
         
         deals = mt5.history_deals_get(from_date, to_date)
         
-        if deals:
+        if deals is None:
+            # FIX 3: Catch and expose silent MT5 API failures
+            error = mt5.last_error()
+            print(f"Failed to fetch deals. MT5 Error Code: {error}")
+        elif len(deals) > 0:
             # FIX 2: Safer DataFrame instantiation for MT5 tuples
             df = pd.DataFrame(list(deals), columns=deals[0]._asdict().keys())
             df['time'] = pd.to_datetime(df['time'], unit='s')
@@ -29,9 +33,7 @@ def investigate():
                 else:
                     print(f"No MT5 deals match {t} in the last 7 days.")
         else:
-            # FIX 3: Catch and expose silent MT5 API failures
-            error = mt5.last_error()
-            print(f"Failed to fetch deals. MT5 Error Code: {error}")
+            print("No deals found in the specified interval.")
             
         mt5.shutdown()
     else:
