@@ -87,7 +87,7 @@ def generate_features(ticks_df, other_asset_df=None):
     batch_size = len(ticks_df)
     nlp_embeddings = np.zeros((batch_size, 768), dtype='float32')
     
-    # Concatenate: (batch, 6) + (batch, 768) -> (batch, 774)
+    # Concatenate: (batch, 8) + (batch, 768) -> (batch, 776)
     full_vector = np.hstack([base_features.values, nlp_embeddings])
     
     # Apply JL Lemma Compression -> (batch, 128)
