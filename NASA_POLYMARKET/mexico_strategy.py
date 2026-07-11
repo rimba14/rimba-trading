@@ -4,6 +4,10 @@ from accuweather_adapter import AccuWeatherAdapter
 from open_meteo_adapter import OpenMeteoAdapter
 import time
 import os
+from dotenv import load_dotenv
+
+# Load configuration / environment variables
+load_dotenv()
 
 class MexicoWeatherStrategy:
     """
@@ -12,9 +16,18 @@ class MexicoWeatherStrategy:
     """
     def __init__(self):
         # Market: Will the highest temperature in Mexico City be 21°C or higher on April 24?
-        self.yes_token = "34126062999425736948029384257632445347548239157449010449157184364086557615775"
-        self.no_token = "17944529757142138818442022713093530061624279168288060812506304230559869068518"
-        self.temp_threshold = 21.0
+        self.yes_token = os.getenv(
+            "MEXICO_YES_TOKEN",
+            "34126062999425736948029384257632445347548239157449010449157184364086557615775"
+        )
+        self.no_token = os.getenv(
+            "MEXICO_NO_TOKEN",
+            "17944529757142138818442022713093530061624279168288060812506304230559869068518"
+        )
+        try:
+            self.temp_threshold = float(os.getenv("MEXICO_TEMP_THRESHOLD", "21.0"))
+        except ValueError:
+            self.temp_threshold = 21.0
         
         self.noaa = NOAAMexicoAdapter()
         self.accu = AccuWeatherAdapter()
