@@ -257,11 +257,19 @@ def get_atr_multipliers(symbol: str, hmm_state: str) -> tuple[float, float]:
         "FOREX":     (6.0, 12.0),
     }.get(asset, (3.0, 6.0))
 
-    if hmm_state == "BULL":
+    state_upper = hmm_state.upper() if hmm_state else ""
+    if state_upper == "BULL":
         base_sl *= 0.85;  base_tp *= 1.15
-    elif hmm_state == "BEAR":
+    elif state_upper == "BEAR":
         base_sl *= 1.15;  base_tp *= 0.85
-    # NEUTRAL / RANGING / CHOPPY → no adjustment (no silent passthrough bug)
+    elif state_upper in ("NEUTRAL", "RANGING", "CHOPPY", "RANGE", "CHOP"):
+        # Explicitly leave parameters unadjusted (no silent passthrough bug)
+        base_sl = base_sl
+        base_tp = base_tp
+    else:
+        # Default fallback for unhandled or unknown states
+        base_sl = base_sl
+        base_tp = base_tp
     return base_sl, base_tp
 
 
