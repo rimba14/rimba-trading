@@ -1138,11 +1138,25 @@ async def run_composite_preflight_checklist(
     # Point 11: Zero-MFE Prevention (Rule 4.1)
     retries = 5
     momentum_confirmed = False
-    tick = mt5.symbol_info_tick(symbol)
+    tick = await asyncio.to_thread(mt5.symbol_info_tick, symbol)
     ticks_count = 8 if is_index == True else 5
     if tick is not None:
+        last_tick_time = None
         for attempt in range(retries):
-            ticks = mt5.copy_ticks_from(symbol, datetime.now(), ticks_count, mt5.COPY_TICKS_ALL)
+            if attempt > 0:
+                await asyncio.sleep(0.1)
+
+            # Retrieve the latest tick to check if a new tick has actually arrived
+            current_tick = await asyncio.to_thread(mt5.symbol_info_tick, symbol)
+            if current_tick is not None:
+                current_tick_time = getattr(current_tick, "time_msc", None) or getattr(current_tick, "time", None)
+                if current_tick_time is not None and current_tick_time == last_tick_time:
+                    # Avoid redundant copy_ticks_from call if market is static/no new ticks have arrived
+                    logger.info(f"[{symbol}] Point 11 Check: No new ticks on attempt {attempt+1}. Soft delaying...")
+                    continue
+                last_tick_time = current_tick_time
+
+            ticks = await asyncio.to_thread(mt5.copy_ticks_from, symbol, datetime.now(), ticks_count, mt5.COPY_TICKS_ALL)
             if ticks is not None and len(ticks) >= ticks_count:
                 last_val = ticks[-1]['ask'] if direction == "BUY" else ticks[-1]['bid']
                 first_val = ticks[0]['ask'] if direction == "BUY" else ticks[0]['bid']
@@ -1151,7 +1165,6 @@ async def run_composite_preflight_checklist(
                     momentum_confirmed = True
                     break
             logger.info(f"[{symbol}] Point 11 Check: Zero-MFE failed on attempt {attempt+1}. Soft delaying...")
-            await asyncio.sleep(0.1)
             
         if not momentum_confirmed:
             return False, f"Point 11 Fail: [HARD_VETO] [MOMENTUM_VETO] Zero-MFE check failed after {retries} retries."
