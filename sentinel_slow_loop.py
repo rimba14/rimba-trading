@@ -2371,10 +2371,14 @@ async def process_matrix_parallel(watchlist: list, force_refresh: bool = False):
         )
         
         # Zero out P-scores in database
-        for symbol in watchlist:
+        import arcticdb.exceptions as arctic_exc
+
+        keys = [f"{symbol}_meta" for symbol in watchlist]
+        batch_res = _arctic_read_batch(keys)
+
+        for symbol, item in zip(watchlist, batch_res):
             try:
-                item = _arctic_read(f"{symbol}_meta")
-                if item is not None:
+                if item is not None and not isinstance(item, arctic_exc.ArcticException) and hasattr(item, 'data'):
                     df = item.data.copy()
                     df.loc[df.index[-1], "meta_conviction"] = 0.50
                     df.loc[df.index[-1], "primary_dir"] = 0
