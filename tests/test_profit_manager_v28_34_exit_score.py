@@ -22,7 +22,11 @@ risk_agent_mock.check_upcoming_tier1_events.return_value = (False, "")
 mt5_mock.symbol_info.return_value = None
 
 import pytest
+import profit_manager_v28_34
 from profit_manager_v28_34 import compute_exit_score, PositionState, ExitSignal
+
+# Link direct import reference to mock to avoid state leakage if module already imported
+profit_manager_v28_34.check_upcoming_tier1_events = risk_agent_mock.check_upcoming_tier1_events
 
 @pytest.fixture
 def base_ps():

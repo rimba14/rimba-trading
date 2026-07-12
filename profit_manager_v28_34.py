@@ -1420,6 +1420,8 @@ class SentinelProfitManager:
                 if should_exit:
                     logger.info(f"[MERIDIAN_EXIT] {pos.symbol} #{pos.ticket} exiting: {exit_reason} (Price={curr:.5f}, BB_Mid={bb_mid:.5f}, KC_Upper/Lower={kc_upper if is_buy else kc_lower:.5f})")
                     market_close(pos, reason=exit_reason)
+                    ps.liquidation_sent = True
+                    ps.last_liquidation_ts = time.time()
                     return
             return  # Skip Momentum profit locks/Fortress Trail for Mean-Reversion trades
 
@@ -1717,22 +1719,30 @@ class SentinelProfitManager:
                     logger.warning(f"[MACRO_EXIT] {symbol} #{pos.ticket}: PHYSICAL_STOP_LOSS_BROKEN")
                     push_exit_signal(pos, "PHYSICAL_STOP_LOSS_BROKEN")
                     market_close(pos, "PHYSICAL_STOP_LOSS_BROKEN")
+                    ps.liquidation_sent = True
+                    ps.last_liquidation_ts = now
                     continue
                 if current_price >= hard_take_profit and hard_take_profit > 0:
                     logger.warning(f"[MACRO_EXIT] {symbol} #{pos.ticket}: PHYSICAL_TAKE_PROFIT_HIT")
                     push_exit_signal(pos, "PHYSICAL_TAKE_PROFIT_HIT")
                     market_close(pos, "PHYSICAL_TAKE_PROFIT_HIT")
+                    ps.liquidation_sent = True
+                    ps.last_liquidation_ts = now
                     continue
             else:
                 if current_price >= hard_stop_loss and hard_stop_loss > 0:
                     logger.warning(f"[MACRO_EXIT] {symbol} #{pos.ticket}: PHYSICAL_STOP_LOSS_BROKEN")
                     push_exit_signal(pos, "PHYSICAL_STOP_LOSS_BROKEN")
                     market_close(pos, "PHYSICAL_STOP_LOSS_BROKEN")
+                    ps.liquidation_sent = True
+                    ps.last_liquidation_ts = now
                     continue
                 if current_price <= hard_take_profit and hard_take_profit > 0:
                     logger.warning(f"[MACRO_EXIT] {symbol} #{pos.ticket}: PHYSICAL_TAKE_PROFIT_HIT")
                     push_exit_signal(pos, "PHYSICAL_TAKE_PROFIT_HIT")
                     market_close(pos, "PHYSICAL_TAKE_PROFIT_HIT")
+                    ps.liquidation_sent = True
+                    ps.last_liquidation_ts = now
                     continue
             
             # 3. Macro Oracle Check: Evaluated formally by the HMM Regime state
@@ -1740,6 +1750,8 @@ class SentinelProfitManager:
                 logger.warning(f"[MACRO_EXIT] {symbol} #{pos.ticket}: ORACLE_REGIME_INVERSION_VERIFIED")
                 push_exit_signal(pos, "ORACLE_REGIME_INVERSION_VERIFIED")
                 market_close(pos, "ORACLE_REGIME_INVERSION_VERIFIED")
+                ps.liquidation_sent = True
+                ps.last_liquidation_ts = now
                 continue
                 
             # 4. Total Trailing/Velocity Blindness: 
@@ -1910,6 +1922,9 @@ if __name__ == "__main__":
         import logging
         logging.getLogger("CADES.ProfitManager").warning(f"[TimeStop] Executing market exit for #{ticket} {symbol}")
         market_close(mt5.position_get(ticket=ticket)[0], reason="ZETA_TIME_STOP")
+        if state:
+            state.liquidation_sent = True
+            state.last_liquidation_ts = time.time()
 
     def _emit_tp_gate_reject(self, ticket: int, symbol: str, result: TPValidationResult) -> None:
         import logging
