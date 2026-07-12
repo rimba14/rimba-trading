@@ -1,0 +1,10 @@
+{
+    "error_type": "CONSTITUTION_BREACH",
+    "order_state": "PENDING",
+    "symbol": "EURUSD",
+    "ticket": 99999,
+    "faulty_sl_distance": 0,
+    "healed_sl_distance": 0.006,
+    "status": "HEAL_SUCCESSFUL",
+    "timestamp": 1783879539.1705105
+}
