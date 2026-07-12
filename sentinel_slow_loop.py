@@ -2549,6 +2549,16 @@ def compile_cades_state(watchlist_ignored: list):
 def _update_cycle_metrics(watchlist: list, error_prefix: str = "UPDATE_PRICE_ERR"):
     """Update global price and ATR metrics for the given watchlist."""
     global _LAST_CYCLE_PRICES, _LAST_CYCLE_ATRs
+    import arcticdb.exceptions as arctic_exc
+
+    # Bulk-load metas to avoid sequential DB reads in the loop
+    keys = [f"{symbol}_meta" for symbol in watchlist]
+    batch_res = _arctic_read_batch(keys)
+    meta_by_symbol = {}
+    for symbol, res in zip(watchlist, batch_res):
+        if res is not None and not isinstance(res, arctic_exc.ArcticException) and hasattr(res, 'data'):
+            meta_by_symbol[symbol] = res
+
     for symbol in watchlist:
         try:
             tick = mt5.symbol_info_tick(symbol)
@@ -2565,7 +2575,7 @@ def _update_cycle_metrics(watchlist: list, error_prefix: str = "UPDATE_PRICE_ERR
                     "volume": tick.volume
                 }
                 # In future, route `tick_event` to standardized handlers
-            meta_item = _arctic_read(f"{symbol}_meta")
+            meta_item = meta_by_symbol.get(symbol)
             if meta_item is not None:
                 _LAST_CYCLE_ATRs[symbol] = float(meta_item.data.iloc[-1].get("atr", 0.0))
         except Exception as e:
