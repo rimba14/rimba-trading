@@ -124,3 +124,35 @@ def test_naked_sweep_caching():
         assert kwargs['info'] == mock_info
         assert kwargs['tick'] == mock_tick
         assert kwargs['d1_atr'] == 0.0050
+
+
+def test_apply_profit_locks_and_helpers():
+    manager = pm.SentinelProfitManager()
+    pos = MockPosition(104, "BTCUSD", 0, 50000.0, sl=49000.0, tp=53000.0)
+
+    ps = pm.PositionState(ticket=104, symbol="BTCUSD", entry_time=123456000, entry_price=50000.0, direction=0, strategy_type="MOMENTUM")
+    ps.initial_sl = 49000.0
+
+    mock_tick = mock.Mock()
+    mock_tick.bid = 52500.0
+    mock_tick.ask = 52501.0
+    mock_tick.time = 123456789
+
+    mock_info = get_mock_symbol_info("BTCUSD")
+
+    with mock.patch("profit_manager_v28_34.mt5.symbol_info", return_value=mock_info), \
+         mock.patch("profit_manager_v28_34.mt5.symbol_info_tick", return_value=mock_tick), \
+         mock.patch("profit_manager_v28_34.normalize_stop", side_effect=lambda s,c,v,**k: v), \
+         mock.patch.object(manager, "_get_active_regime", return_value="RANGE") as mock_regime, \
+         mock.patch.object(manager, "_handle_range_harvesting_and_scale_out", return_value=True) as mock_harvest, \
+         mock.patch.object(manager, "_calculate_trailing_sl", return_value=(51000.0, True)) as mock_trail, \
+         mock.patch.object(manager, "_dispatch_sltp_modification") as mock_dispatch:
+
+        manager._apply_profit_locks(pos, ps, 500.0, 2.0, 4.0, 52500.0, 0.0)
+
+        mock_regime.assert_called_once_with("BTCUSD")
+        mock_harvest.assert_called_once()
+        mock_trail.assert_called_once()
+        mock_dispatch.assert_called_once_with(
+            pos, ps, 51000.0, 50300.0, True, True, 52500.0, 500.0, 2.0
+        )
