@@ -22,6 +22,8 @@ risk_agent_mock.check_upcoming_tier1_events.return_value = (False, "")
 mt5_mock.symbol_info.return_value = None
 
 import pytest
+import profit_manager_v28_34 as pm_module
+pm_module.check_upcoming_tier1_events = risk_agent_mock.check_upcoming_tier1_events
 from profit_manager_v28_34 import compute_exit_score, PositionState, ExitSignal
 
 @pytest.fixture
