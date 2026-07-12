@@ -48,7 +48,7 @@ class TestCLIQuickCommands:
         cli.console.print.assert_not_called()
 
     def test_exec_command_stderr_shown_on_no_stdout(self):
-        cli = self._make_cli({"err": {"type": "exec", "command": "echo error >&2"}})
+        cli = self._make_cli({"err": {"type": "exec", "command": "python3 -c \"import sys; sys.stderr.write('error\\n')\""}})
         result = cli.process_command("/err")
         assert result is True
         # stderr fallback — should print something
