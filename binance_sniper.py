@@ -168,6 +168,8 @@ async def execute_trade(signal: TradeSignal):
             
         return {"status": "success", "main_order": main_order['id']}
         
+    except HTTPException as he:
+        raise he
     except Exception as e:
         logger.error(f"Execution Error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
