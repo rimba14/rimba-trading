@@ -1039,28 +1039,24 @@ def push_to_orchestrator(payload: Dict[str, Any]):
     except Exception as e:
         logging.error(f"[COGNITION_ROUTE] [FAIL] Error handling HITL staging logic: {e}")
 
-# -- Main Oracle Update --------------------------------------------------------
-def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
-    global _MODEL_DRIFT_HALT, _OFFICIAL_REGIME, _WASSERSTEIN_HISTORY, _LAST_UPDATE
+def _preflight_and_macro_checks(symbol: str, force_refresh: bool) -> tuple[bool, Optional[dict]]:
+    """Handles model drift halts, cooldowns, global macro halts, and black swan overrides."""
+    global _MODEL_DRIFT_HALT, _LAST_UPDATE
     if _MODEL_DRIFT_HALT:
         logging.critical(f"[CRITICAL MODEL DRIFT] Autonomous trading is HALTED due to model mode collapse.")
-        return None
-
-    data_quality_flag = "PRISTINE"
-    is_this_symbol_starved = False
+        return False, None
 
     now = time.time()
     if now - _LAST_UPDATE.get(symbol, 0) < ORACLE_COOLDOWN:
-        return None
+        return False, None
     _LAST_UPDATE[symbol] = now
 
-    # -- Macro Halt & Black Swan Override (v19.5) ----------------------------
     m_state = {"global_macro_sentiment": 0.0, "black_swan_risk": 0.0, "asset_specific_catalysts": {}}
     
     if HALT_PATH.exists():
         logging.critical("[MACRO_HALT] Global suspension active. Sleeping 60 s.")
         time.sleep(60)
-        return None
+        return False, None
 
     try:
         macro_path = PROJECT_ROOT / "data" / "macro_state.json"
@@ -1076,7 +1072,7 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
                         "reasoning": "BLACK SWAN SUPREME OVERRIDE",
                         "timestamp": int(time.time())
                     })
-                    return None
+                    return False, None
     except Exception as e:
         logging.warning(f"[MACRO_STATE] Failed to check black swan risk: {e}")
 
@@ -1084,6 +1080,367 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
         logging.info(f"[{symbol}] Previous signal is stale. Curing via fresh oracle update...")
 
     time.sleep(random.uniform(0.05, 0.3))
+    return True, m_state
+
+
+def _ingest_market_data(symbol: str) -> tuple[Optional[pd.DataFrame], str, bool]:
+    """Ingests market tick data, with an M1 OHLCV anti-starvation fallback."""
+    # 1. Force a single tick request to wake up the broker's data stream
+    mt5.symbol_info_tick(symbol)
+
+    df_m15 = None
+    max_retries = 5
+    for attempt in range(max_retries):
+        df_m15 = sigproc.get_tick_dataframe(symbol, 2100)
+        if df_m15 is not None and len(df_m15) >= 512:
+            break
+        time.sleep(1.0)
+
+    data_quality_flag = "PRISTINE"
+    is_this_symbol_starved = False
+
+    if df_m15 is None or len(df_m15) < 512:
+        # Directive 2: M1 OHLCV Anti-Starvation Fallback
+        logging.warning(f"[TICKER_ERROR] {symbol}: insufficient ticks after {max_retries} attempts. Attempting M1 OHLCV fallback...")
+        data_quality_flag = "DEGRADED"
+        is_this_symbol_starved = True
+
+        if symbol.upper() in CORE_MAJORS:
+            global _TICK_STARVATION_DETECTED
+            _TICK_STARVATION_DETECTED = True
+            logging.critical(f"[{symbol}] CORE MAJOR STARVATION. Triggering Global Lock.")
+        else:
+            logging.warning(f"[{symbol}] Minor asset starved. Quarantining locally.")
+
+        _INDICES = {"NAS100", "US30", "SP500", "SPX500", "GER40", "US2000", "HK50"}
+        if symbol.upper() in _INDICES:
+            global _INDEX_STARVATION_DETECTED
+            _INDEX_STARVATION_DETECTED = True
+
+        try:
+            # Directive 1: Increase lookback by 100 (from 750 to 850)
+            rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, 850)
+            if rates is not None and len(rates) >= 512:
+                df_m15 = pd.DataFrame(rates)
+                df_m15['time'] = pd.to_datetime(df_m15['time'], unit='s')
+                df_m15.rename(columns={'tick_volume': 'tick_volume'}, inplace=True)
+                if 'real_volume' not in df_m15.columns:
+                    df_m15['real_volume'] = df_m15.get('tick_volume', 0)
+                if 'volume' not in df_m15.columns:
+                    df_m15['volume'] = df_m15['real_volume']
+                if 'tick_volume' not in df_m15.columns:
+                    df_m15['tick_volume'] = df_m15['real_volume']
+                logging.info(f"[ANTI-STARVATION] {symbol}: M1 OHLCV fallback SUCCESS ({len(df_m15)} bars).")
+            else:
+                err = mt5.last_error()
+                logging.error(f"[TICKER_ERROR] {symbol}: M1 fallback also insufficient. MT5 Error: {err}. Skipping.")
+                return None, "DEGRADED", True
+        except Exception as _fe:
+            logging.error(f"[TICKER_ERROR] {symbol}: M1 fallback exception: {_fe}. Skipping.")
+            return None, "DEGRADED", True
+
+    return df_m15, data_quality_flag, is_this_symbol_starved
+
+
+def _check_zero_variance_bypass(
+    symbol: str, df_m15: pd.DataFrame, df_h1: Optional[pd.DataFrame], is_this_symbol_starved: bool, m_state: dict
+) -> tuple[bool, Optional[dict]]:
+    """Checks for active price variance. Stagnation triggers fallback bypass if the market is stagnant."""
+    if df_m15 is not None and not df_m15.empty:
+        price_variance = df_m15['close'].tail(10).std()
+        cumulative_volume = df_m15['tick_volume'].tail(10).sum() if 'tick_volume' in df_m15.columns else 0
+        # Allow active price variance to bypass the cumulative_volume == 0 check.
+        # Stagnation is only triggered if the price variance is flat or NaN.
+        import sentinel_config
+        if pd.isna(price_variance) or price_variance < getattr(sentinel_config, 'STAGNANT_VARIANCE_THRESHOLD', 1e-7):
+            logging.warning(f"[SLOW_LOOP] [STAGNANT] Asset flatlining. Skipping cycle to protect matrix stability.")
+            import os as _os, json as _json
+            _os.makedirs("shap_diagnostics", exist_ok=True)
+            with open(f"shap_diagnostics/{symbol}_stagnant.json", "w") as f:
+                _json.dump({"status": "STAGNANT", "variance": float(price_variance) if not pd.isna(price_variance) else 0.0, "volume": float(cumulative_volume)}, f)
+            return True, {
+                "df_ml": None, "df_ta": None, "df_m15": df_m15, "df_h1": df_h1, "df_h4": None,
+                "swing_alpha": {}, "latest_swing": {}, "vrs": 1.0,
+                "wasserstein_state": "MARKET_CLOSED_OR_STAGNANT", "wasser_prob": 1.0,
+                "label_probs": {"MARKET_CLOSED_OR_STAGNANT": 1.0}, "data_quality_flag": "DEAD_MARKET",
+                "is_this_symbol_starved": is_this_symbol_starved, "atr": 0.0010, "m_state": m_state
+            }
+    return False, None
+
+
+def _calculate_ta_features(df_m15: pd.DataFrame) -> pd.DataFrame:
+    """Calculates classic technical indicators (RSI, MACD, Wy_trend, BB position, WHL_vol)."""
+    df_ta = df_m15.copy()
+    c = df_ta["close"]
+    delta = c.diff()
+    gain  = delta.where(delta > 0, 0).rolling(14).mean()
+    loss  = (-delta.where(delta < 0, 0)).rolling(14).mean()
+    df_ta["W_rsi"]    = 100 - (100 / (1 + gain / (loss + 1e-9)))
+    ema12 = c.ewm(span=12, adjust=False).mean()
+    ema26 = c.ewm(span=26, adjust=False).mean()
+    macd  = ema12 - ema26
+    df_ta["W_macd"]   = macd - macd.ewm(span=9, adjust=False).mean()
+    ema20 = c.ewm(span=20, adjust=False).mean()
+    ema50 = c.ewm(span=50, adjust=False).mean()
+    df_ta["Wy_trend"] = (ema20 - ema50) / (c * 0.01 + 1e-9)
+    ma20  = c.rolling(20).mean(); std20 = c.rolling(20).std()
+    df_ta["B_bbpos"]  = (c - (ma20 - 2*std20)) / (4*std20 + 1e-9)
+    df_ta["WHL_vol"]  = c.pct_change().rolling(20).std()
+    df_ta["S_struct"]  = 0.5
+    return df_ta
+
+
+def _apply_stl_fracdiff_normalization(
+    symbol: str, df_ta: pd.DataFrame, current_quality: str
+) -> tuple[pd.DataFrame, int, str]:
+    """Applies STL Price decomposition to target ML inputs at seasonality, followed by fracdiff optimization and normalization."""
+    df_ml = df_ta.copy()
+    clipped_features_count = 0
+    for col in ["open", "high", "low", "close"]:
+        # STL price decomposition to target ML inputs at seasonality component (S_t)
+        series = df_ta[col].values
+        try:
+            res = STL(series, period=24, robust=True).fit()
+            s_t = res.seasonal
+        except Exception as stl_err:
+            logging.warning(f"STL decomposition failed for {col}: {stl_err}. Falling back to raw series.")
+            s_t = series
+
+        opt_d, fd = optimize_fracdiff_d(s_t)
+        pad = len(df_ta) - len(fd)
+
+        # Audit Z-score bounds clipping on final row (Rule 2.1)
+        mean_val = np.mean(fd)
+        std_val = np.std(fd) + 1e-9
+        final_fd_val = fd[-1]
+        z_score = (final_fd_val - mean_val) / std_val
+        if abs(z_score) >= 5.0:
+            clipped_features_count += 1
+
+        norm_fd = sigproc.strict_normalize(fd)
+        df_ml[col] = np.pad(norm_fd, (pad, 0), mode="edge")
+
+    quality = current_quality
+    if clipped_features_count > 3:
+        quality = "DEGRADED"
+        logging.warning(f"[{symbol}] DEGRADED_DATA_VETO: Z-score clipping on {clipped_features_count} (>3) features.")
+    logging.info(f"[{symbol}] FracDiff + Strict Normalization [-5, 5] applied. Clipped features: {clipped_features_count}")
+    return df_ml, clipped_features_count, quality
+
+
+def _run_feature_engineering(
+    symbol: str, df_ml: pd.DataFrame, df_h1: Optional[pd.DataFrame], latest_swing: Optional[pd.Series]
+) -> tuple[Optional[pd.DataFrame], float]:
+    """Calculates VRS, applies feature engineering, performs spectral fingerprinting, slices history, and bfills NaNs."""
+    vol_col = "tick_volume" if "tick_volume" in df_ml.columns else "volume"
+    current_rank = _GLOBAL_CS_RANKS.get(symbol, 0.5)
+
+    # Calculate VRS
+    try:
+        rvol = float(latest_swing.get("rvol", 1.0)) if (latest_swing is not None) else 1.0
+        if np.isnan(rvol) or np.isinf(rvol):
+            rvol = 1.0
+        if df_h1 is not None and len(df_h1) >= 20:
+            short_atr = utils.calculate_atr(df_h1.tail(5))
+            long_atr = utils.calculate_atr(df_h1.tail(20))
+            if long_atr > 0:
+                atr_ratio = short_atr / long_atr
+                if np.isnan(atr_ratio) or np.isinf(atr_ratio):
+                    atr_ratio = 1.0
+                vrs = (0.5 * rvol) + (0.5 * atr_ratio)
+            else:
+                vrs = rvol
+        else:
+            vrs = rvol
+    except Exception:
+        vrs = 1.0
+    if np.isnan(vrs) or np.isinf(vrs):
+        vrs = 1.0
+    vrs = float(np.clip(vrs, 0.1, 3.0))
+
+    try:
+        df_ml_eng = feat_eng.engineer_features(
+            df_ml,
+            price_col="close",
+            volume_col=vol_col,
+            frac_d=0.45,
+            fft_top_k=3,
+            cs_rank=current_rank,
+            vrs=vrs
+        )
+
+        if df_ml_eng is not None:
+            # Spectral Fingerprinting: rolling FFT extraction of dominant amplitudes
+            close_prices = df_ml_eng["close"].values
+            fft_amp_1 = np.zeros(len(df_ml_eng))
+            fft_amp_2 = np.zeros(len(df_ml_eng))
+            fft_amp_3 = np.zeros(len(df_ml_eng))
+
+            window_size = 64
+            for idx in range(len(df_ml_eng)):
+                if idx < window_size:
+                    win = close_prices[:idx + 1]
+                else:
+                    win = close_prices[idx - window_size + 1: idx + 1]
+
+                if len(win) > 3:
+                    fft_vals = np.fft.rfft(win)
+                    fft_amps = np.abs(fft_vals)
+                    if len(fft_amps) > 1:
+                        fft_amps[0] = 0.0 # Ignore DC component
+                    sorted_amps = np.sort(fft_amps)[::-1]
+                    fft_amp_1[idx] = sorted_amps[0] if len(sorted_amps) > 0 else 0.0
+                    fft_amp_2[idx] = sorted_amps[1] if len(sorted_amps) > 1 else 0.0
+                    fft_amp_3[idx] = sorted_amps[2] if len(sorted_amps) > 2 else 0.0
+
+            df_ml_eng["fft_amp_1"] = fft_amp_1
+            df_ml_eng["fft_amp_2"] = fft_amp_2
+            df_ml_eng["fft_amp_3"] = fft_amp_3
+            df_ml_eng['frac_diff_price'] = df_ml_eng['close']
+
+        # Directive 1: Slice off the first 100 historical rows to discard mathematical tail
+        if df_ml_eng is not None and len(df_ml_eng) > 100:
+            df_ml_eng = df_ml_eng.iloc[100:].copy()
+            try:
+                df_ml_eng.fillna(method='bfill', inplace=True)
+            except Exception:
+                df_ml_eng.bfill(inplace=True)
+
+        nan_count = df_ml_eng.isna().sum().sum() if df_ml_eng is not None else 0
+        logging.info(f"[{symbol}] v22.4 Feature Engineering applied: [FracDiff, FFT, CS_Rank={current_rank:.2f}]. NaN Count: {nan_count}")
+        if nan_count > 0:
+            logging.warning(f"[{symbol}] WARNING: NaNs detected in features: {df_ml_eng.isna().sum()[df_ml_eng.isna().sum() > 0]}")
+        return df_ml_eng, vrs
+    except Exception as e:
+        logging.error(f"[{symbol}] FEATURE_ENGINEERING_CRITICAL_FAILURE (Non-Fatal for Swing): {e}")
+        return None, vrs
+
+
+def _validate_ml_data(symbol: str, df_ml: Optional[pd.DataFrame], latest_swing: Optional[pd.Series]) -> bool:
+    """Verifies that the final ML features do not contain NaNs or Infs."""
+    if df_ml is not None:
+        if len(df_ml) < 512 and latest_swing is None:
+            logging.error(f"[TICKER_ERROR] {symbol}: <512 clean bars and no swing fallback. Skipping.")
+            return False
+
+        # Verify the FINAL ROW has valid (non-NaN) features
+        _warmup_cols = ["frac_diff_price", "fft_amp_1", "fft_amp_2", "fft_amp_3"]
+        _final_row = df_ml.iloc[-1]
+        _nan_features = [c for c in _warmup_cols if c in df_ml.columns and (pd.isna(_final_row[c]) or np.isinf(_final_row[c]))]
+        if _nan_features and latest_swing is None:
+            logging.critical(f"[FATAL] {symbol}: Model input contains NaNs/Infs in {_nan_features}. Halting inference for {symbol}.")
+            return False
+    elif latest_swing is None:
+        logging.critical(f"[FATAL] {symbol}: No ML data and no Swing fallback. Halting.")
+        return False
+    return True
+
+
+def _calculate_wasserstein_regime(
+    symbol: str, df_ml: Optional[pd.DataFrame], df_h1: Optional[pd.DataFrame]
+) -> tuple[str, float, dict, Optional[float], float]:
+    """Calculates Wasserstein regime clustering, debounces via hysteresis, cross-verifies Crisis conditions, and writes state."""
+    global _OFFICIAL_REGIME, _WASSERSTEIN_HISTORY
+    if df_ml is not None and "frac_diff_price" in df_ml.columns:
+        raw_wasser_state, wasser_prob, label_probs = _wasserstein_clusterer.get_current_state(df_ml["frac_diff_price"].dropna().values)
+    else:
+        raw_wasser_state, wasser_prob, label_probs = "LOW-VOL TREND", 1.0, {"LOW-VOL TREND": 1.0}
+
+    # Regime Hysteresis (Debouncing)
+    if symbol not in _OFFICIAL_REGIME:
+        _OFFICIAL_REGIME[symbol] = raw_wasser_state
+
+    _WASSERSTEIN_HISTORY[symbol].append(raw_wasser_state)
+    if len(_WASSERSTEIN_HISTORY[symbol]) > 3:
+        _WASSERSTEIN_HISTORY[symbol].pop(0)
+
+    if len(_WASSERSTEIN_HISTORY[symbol]) == 3 and all(s == raw_wasser_state for s in _WASSERSTEIN_HISTORY[symbol]):
+        _OFFICIAL_REGIME[symbol] = raw_wasser_state
+
+    wasserstein_state = _OFFICIAL_REGIME[symbol]
+
+    regime_state = wasserstein_state
+    adjusted_conviction = None
+    # Cross-verify Crisis with actual market panic metrics
+    if regime_state == "CRISIS_TAIL":
+        if df_h1 is not None and len(df_h1) >= 20:
+            h_high = df_h1['high'].values
+            h_low = df_h1['low'].values
+            h_close = df_h1['close'].values
+            h_vol = df_h1['tick_volume'].values if 'tick_volume' in df_h1.columns else df_h1['volume'].values
+
+            tr_list = []
+            for i in range(1, len(df_h1)):
+                tr = max(h_high[i] - h_low[i], abs(h_high[i] - h_close[i-1]), abs(h_low[i] - h_close[i-1]))
+                tr_list.append(tr)
+
+            trailing_20_period_ATR = sum(tr_list[-20:]) / min(len(tr_list), 20) if len(tr_list) > 0 else 0.0010
+            current_ATR = tr_list[-1] if len(tr_list) > 0 else 0.0010
+
+            current_volume = float(h_vol[-1])
+            trailing_20_period_volume = float(np.mean(h_vol[-20:]))
+
+            import sentinel_config
+            is_crypto_or_index = symbol.upper() in getattr(sentinel_config, 'CRYPTO_BASE_SYMBOLS', []) or any(ind in symbol.upper() for ind in ["SP500", "NAS100", "US30", "GER40", "HK50", "US2000", "FRA40"])
+            if not is_crypto_or_index and (current_ATR < trailing_20_period_ATR or current_volume < trailing_20_period_volume):
+                # This is not a crisis; it is a liquidity vacuum/dead zone.
+                regime_state = "MARKET_CLOSED_OR_STAGNANT"
+                adjusted_conviction = 0.0
+                logging.warning(f"[{symbol}] False CRISIS_TAIL detected (Low Vol/Vol). Downgrading to STAGNANT.")
+    wasserstein_state = regime_state
+
+    atr = utils.calculate_atr(df_h1) if df_h1 is not None else 0.0010
+    logging.info(f"[HMM] {symbol}: Raw={raw_wasser_state} -> Official={wasserstein_state} (p={wasser_prob:.3f}) | ATR(H1)={atr:.5f}")
+
+    _arctic_write(f"{symbol}_wasserstein", pd.DataFrame([{
+        "state": wasserstein_state,
+        "prob": float(wasser_prob),
+        "atr": float(atr),
+        "timestamp": utils.get_utc_epoch(),
+    }]))
+
+    return wasserstein_state, wasser_prob, label_probs, adjusted_conviction, atr
+
+
+def _check_hmm_regime_stability(symbol: str, df_m15: pd.DataFrame, df_ta: pd.DataFrame) -> None:
+    """Performs HMM regime stability and BOCPD analysis and saves the metrics."""
+    try:
+        import gitagent_hmm
+        # 1. Group tick sequences into dollar bars
+        df_bars = ticks_to_dollar_bars(df_m15, threshold=500000.0)
+
+        # 2. Compute OFI and run BOCPD
+        cp_probs = calculate_ofi_and_bocpd(df_bars)
+
+        if df_ta is not None and 'time' in df_ta.columns:
+            times = pd.to_datetime(df_ta['time'])
+            mask = (times.dt.weekday < 5) & (times.dt.hour >= 7) & (times.dt.hour <= 21)
+            df_active = df_ta[mask]
+            hmm_prices = df_active["close"].values
+        else:
+            hmm_prices = df_ta["close"].values if df_ta is not None else None
+
+        if hmm_prices is not None and len(hmm_prices) >= 60:
+            _, _, hmm_label_probs = gitagent_hmm.get_current_state(hmm_prices, lookback=200, cp_probs=cp_probs)
+            cond_num = hmm_label_probs.get("regime_condition_number", 1.0)
+        else:
+            cond_num = 1.0
+    except Exception as hmm_err:
+        logging.error(f"[{symbol}] HMM regime stability check failed: {hmm_err}")
+        cond_num = 1.0
+
+    _arctic_write(f"{symbol}_regime_metrics", pd.DataFrame([{
+        "regime_condition_number": float(cond_num),
+        "timestamp": utils.get_utc_epoch(),
+    }]))
+
+
+# -- Main Oracle Update --------------------------------------------------------
+def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -> Optional[dict]:
+    # 1. Preflight and Macro Checks
+    success, m_state = _preflight_and_macro_checks(symbol, force_refresh)
+    if not success:
+        return None
 
     df_m15 = df_ta = df_ml = None
     latest_swing = None # v27.0: Store swing alpha features for Heuristic Override
@@ -1113,333 +1470,36 @@ def fetch_and_calculate_raw_features(symbol: str, force_refresh: bool = False) -
         except Exception as _h1_err:
             logging.warning(f"[{symbol}] v27.0 Swing Alpha failed: {_h1_err}. Proceeding with tick fallback.")
         
-        # 1. Force a single tick request to wake up the broker's data stream
-        mt5.symbol_info_tick(symbol)
-        
-        # Directive 1: Increase lookback by 100 (from 2000 to 2100)
-        df_m15 = None
-        max_retries = 5
-        for attempt in range(max_retries):
-            df_m15 = sigproc.get_tick_dataframe(symbol, 2100)
-            if df_m15 is not None and len(df_m15) >= 512:
-                break
-            time.sleep(1.0)
-
-        if df_m15 is None or len(df_m15) < 512:
-            # Directive 2: M1 OHLCV Anti-Starvation Fallback
-            logging.warning(f"[TICKER_ERROR] {symbol}: insufficient ticks after {max_retries} attempts. Attempting M1 OHLCV fallback...")
-            data_quality_flag = "DEGRADED"
-            is_this_symbol_starved = True
-            
-            if symbol.upper() in CORE_MAJORS:
-                global _TICK_STARVATION_DETECTED
-                logging.critical(f"[{symbol}] CORE MAJOR STARVATION. Triggering Global Lock.")
-            else:
-                logging.warning(f"[{symbol}] Minor asset starved. Quarantining locally.")
-                
-            _INDICES = {"NAS100", "US30", "SP500", "SPX500", "GER40", "US2000", "HK50"}
-            if symbol.upper() in _INDICES:
-                global _INDEX_STARVATION_DETECTED
-
-            try:
-                # Directive 1: Increase lookback by 100 (from 750 to 850)
-                rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, 850)
-                if rates is not None and len(rates) >= 512:
-                    df_m15 = pd.DataFrame(rates)
-                    df_m15['time'] = pd.to_datetime(df_m15['time'], unit='s')
-                    df_m15.rename(columns={'tick_volume': 'tick_volume'}, inplace=True)
-                    if 'real_volume' not in df_m15.columns:
-                        df_m15['real_volume'] = df_m15.get('tick_volume', 0)
-                    if 'volume' not in df_m15.columns:
-                        df_m15['volume'] = df_m15['real_volume']
-                    if 'tick_volume' not in df_m15.columns:
-                        df_m15['tick_volume'] = df_m15['real_volume']
-                    logging.info(f"[ANTI-STARVATION] {symbol}: M1 OHLCV fallback SUCCESS ({len(df_m15)} bars).")
-                else:
-                    err = mt5.last_error()
-                    logging.error(f"[TICKER_ERROR] {symbol}: M1 fallback also insufficient. MT5 Error: {err}. Skipping.")
-                    return None
-            except Exception as _fe:
-                logging.error(f"[TICKER_ERROR] {symbol}: M1 fallback exception: {_fe}. Skipping.")
-                return None
-
-        # Directive 1: Zero-Variance Bypass
-        if df_m15 is not None and not df_m15.empty:
-            price_variance = df_m15['close'].tail(10).std()
-            cumulative_volume = df_m15['tick_volume'].tail(10).sum() if 'tick_volume' in df_m15.columns else 0
-            # Allow active price variance to bypass the cumulative_volume == 0 check.
-            # Stagnation is only triggered if the price variance is flat or NaN.
-            import sentinel_config
-            if pd.isna(price_variance) or price_variance < getattr(sentinel_config, 'STAGNANT_VARIANCE_THRESHOLD', 1e-7):
-                logging.warning(f"[SLOW_LOOP] [STAGNANT] Asset flatlining. Skipping cycle to protect matrix stability.")
-                import os as _os, json as _json
-                _os.makedirs("shap_diagnostics", exist_ok=True)
-                with open(f"shap_diagnostics/{symbol}_stagnant.json", "w") as f:
-                    _json.dump({"status": "STAGNANT", "variance": float(price_variance) if not pd.isna(price_variance) else 0.0, "volume": float(cumulative_volume)}, f)
-                return {
-                    "df_ml": None, "df_ta": None, "df_m15": df_m15, "df_h1": df_h1, "df_h4": None,
-                    "swing_alpha": {}, "latest_swing": {}, "vrs": 1.0,
-                    "wasserstein_state": "MARKET_STAGNANT", "wasser_prob": 1.0,
-                    "label_probs": {"MARKET_STAGNANT": 1.0}, "data_quality_flag": "DEAD_MARKET",
-                    "is_this_symbol_starved": is_this_symbol_starved, "atr": 0.0010, "m_state": m_state
-                }
-                logging.warning(f"[{symbol}] ZERO-VARIANCE DETECTED (stagnant market). Bypassing FracDiff/HMM.")
-                return {
-                    "df_ml": None,
-                    "df_ta": None,
-                    "df_m15": df_m15,
-                    "df_h1": df_h1,
-                    "df_h4": None,
-                    "swing_alpha": {},
-                    "latest_swing": {},
-                    "vrs": 1.0,
-                    "wasserstein_state": "MARKET_CLOSED_OR_STAGNANT",
-                    "wasser_prob": 1.0,
-                    "label_probs": {"MARKET_CLOSED_OR_STAGNANT": 1.0},
-                    "data_quality_flag": "DEAD_MARKET",
-                    "is_this_symbol_starved": is_this_symbol_starved,
-                    "atr": 0.0010,
-                    "m_state": m_state
-                }
-
-        df_ta = df_m15.copy()
-        c = df_ta["close"]
-        delta = c.diff()
-        gain  = delta.where(delta > 0, 0).rolling(14).mean()
-        loss  = (-delta.where(delta < 0, 0)).rolling(14).mean()
-        df_ta["W_rsi"]    = 100 - (100 / (1 + gain / (loss + 1e-9)))
-        ema12 = c.ewm(span=12, adjust=False).mean()
-        ema26 = c.ewm(span=26, adjust=False).mean()
-        macd  = ema12 - ema26
-        df_ta["W_macd"]   = macd - macd.ewm(span=9, adjust=False).mean()
-        ema20 = c.ewm(span=20, adjust=False).mean()
-        ema50 = c.ewm(span=50, adjust=False).mean()
-        df_ta["Wy_trend"] = (ema20 - ema50) / (c * 0.01 + 1e-9)
-        ma20  = c.rolling(20).mean(); std20 = c.rolling(20).std()
-        df_ta["B_bbpos"]  = (c - (ma20 - 2*std20)) / (4*std20 + 1e-9)
-        df_ta["WHL_vol"]  = c.pct_change().rolling(20).std()
-        df_ta["S_struct"]  = 0.5
-
-        df_ml = df_ta.copy()
-        clipped_features_count = 0
-        for col in ["open", "high", "low", "close"]:
-            # STL price decomposition to target ML inputs at seasonality component (S_t)
-            series = df_ta[col].values
-            try:
-                res = STL(series, period=24, robust=True).fit()
-                s_t = res.seasonal
-            except Exception as stl_err:
-                logging.warning(f"STL decomposition failed for {col}: {stl_err}. Falling back to raw series.")
-                s_t = series
-
-            opt_d, fd = optimize_fracdiff_d(s_t)
-            pad = len(df_ta) - len(fd)
-            
-            # Audit Z-score bounds clipping on final row (Rule 2.1)
-            mean_val = np.mean(fd)
-            std_val = np.std(fd) + 1e-9
-            final_fd_val = fd[-1]
-            z_score = (final_fd_val - mean_val) / std_val
-            if abs(z_score) >= 5.0:
-                clipped_features_count += 1
-                
-            norm_fd = sigproc.strict_normalize(fd)
-            df_ml[col] = np.pad(norm_fd, (pad, 0), mode="edge")
-            
-        if clipped_features_count > 3:
-            data_quality_flag = "DEGRADED"
-            logging.warning(f"[{symbol}] DEGRADED_DATA_VETO: Z-score clipping on {clipped_features_count} (>3) features.")
-        logging.info(f"[{symbol}] FracDiff + Strict Normalization [-5, 5] applied. Clipped features: {clipped_features_count}")
-
-        vol_col = "tick_volume" if "tick_volume" in df_ml.columns else "volume"
-        current_rank = _GLOBAL_CS_RANKS.get(symbol, 0.5)
-        
-        # Calculate VRS
-        try:
-            rvol = float(latest_swing.get("rvol", 1.0)) if (latest_swing is not None) else 1.0
-            if np.isnan(rvol) or np.isinf(rvol):
-                rvol = 1.0
-            if df_h1 is not None and len(df_h1) >= 20:
-                short_atr = utils.calculate_atr(df_h1.tail(5))
-                long_atr = utils.calculate_atr(df_h1.tail(20))
-                if long_atr > 0:
-                    atr_ratio = short_atr / long_atr
-                    if np.isnan(atr_ratio) or np.isinf(atr_ratio):
-                        atr_ratio = 1.0
-                    vrs = (0.5 * rvol) + (0.5 * atr_ratio)
-                else:
-                    vrs = rvol
-            else:
-                vrs = rvol
-        except Exception:
-            vrs = 1.0
-        if np.isnan(vrs) or np.isinf(vrs):
-            vrs = 1.0
-        vrs = float(np.clip(vrs, 0.1, 3.0))
-
-        try:
-            df_ml = feat_eng.engineer_features(
-                df_ml,
-                price_col="close",
-                volume_col=vol_col,
-                frac_d=0.45,
-                fft_top_k=3,
-                cs_rank=current_rank,
-                vrs=vrs
-            )
-            
-            if df_ml is not None:
-                # Spectral Fingerprinting: rolling FFT extraction of dominant amplitudes
-                close_prices = df_ml["close"].values
-                fft_amp_1 = np.zeros(len(df_ml))
-                fft_amp_2 = np.zeros(len(df_ml))
-                fft_amp_3 = np.zeros(len(df_ml))
-                
-                window_size = 64
-                for idx in range(len(df_ml)):
-                    if idx < window_size:
-                        win = close_prices[:idx + 1]
-                    else:
-                        win = close_prices[idx - window_size + 1: idx + 1]
-                    
-                    if len(win) > 3:
-                        fft_vals = np.fft.rfft(win)
-                        fft_amps = np.abs(fft_vals)
-                        if len(fft_amps) > 1:
-                            fft_amps[0] = 0.0 # Ignore DC component
-                        sorted_amps = np.sort(fft_amps)[::-1]
-                        fft_amp_1[idx] = sorted_amps[0] if len(sorted_amps) > 0 else 0.0
-                        fft_amp_2[idx] = sorted_amps[1] if len(sorted_amps) > 1 else 0.0
-                        fft_amp_3[idx] = sorted_amps[2] if len(sorted_amps) > 2 else 0.0
-                
-                df_ml["fft_amp_1"] = fft_amp_1
-                df_ml["fft_amp_2"] = fft_amp_2
-                df_ml["fft_amp_3"] = fft_amp_3
-                df_ml['frac_diff_price'] = df_ml['close']
-
-            # Directive 1: Slice off the first 100 historical rows to discard mathematical tail
-            if df_ml is not None and len(df_ml) > 100:
-                df_ml = df_ml.iloc[100:].copy()
-                try:
-                    df_ml.fillna(method='bfill', inplace=True)
-                except Exception:
-                    df_ml.bfill(inplace=True)
-
-            nan_count = df_ml.isna().sum().sum() if df_ml is not None else 0
-            logging.info(f"[{symbol}] v22.4 Feature Engineering applied: [FracDiff, FFT, CS_Rank={current_rank:.2f}]. NaN Count: {nan_count}")
-            if nan_count > 0:
-                logging.warning(f"[{symbol}] WARNING: NaNs detected in features: {df_ml.isna().sum()[df_ml.isna().sum() > 0]}")
-        except Exception as e:
-            logging.error(f"[{symbol}] FEATURE_ENGINEERING_CRITICAL_FAILURE (Non-Fatal for Swing): {e}")
-            if latest_swing is None:
-                return None
-
-        if df_ml is not None:
-            df_ml = df_ml.dropna()
-            if len(df_ml) < 512 and latest_swing is None:
-                logging.error(f"[TICKER_ERROR] {symbol}: <512 clean bars and no swing fallback. Skipping.")
-                return None
-
-        # Verify the FINAL ROW has valid (non-NaN) features
-        if df_ml is not None:
-            _warmup_cols = ["frac_diff_price", "fft_amp_1", "fft_amp_2", "fft_amp_3"]
-            _final_row = df_ml.iloc[-1]
-            _nan_features = [c for c in _warmup_cols if c in df_ml.columns and (pd.isna(_final_row[c]) or np.isinf(_final_row[c]))]
-            if _nan_features and latest_swing is None:
-                logging.critical(f"[FATAL] {symbol}: Model input contains NaNs/Infs in {_nan_features}. Halting inference for {symbol}.")
-                return None
-        elif latest_swing is None:
-            logging.critical(f"[FATAL] {symbol}: No ML data and no Swing fallback. Halting.")
+        # 2. Ingest Market Data (Tick / Fallback M1 OHLCV)
+        df_m15, data_quality_flag, is_this_symbol_starved = _ingest_market_data(symbol)
+        if df_m15 is None:
             return None
 
-        if df_ml is not None and "frac_diff_price" in df_ml.columns:
-            raw_wasser_state, wasser_prob, label_probs = _wasserstein_clusterer.get_current_state(df_ml["frac_diff_price"].dropna().values)
-        else:
-            raw_wasser_state, wasser_prob, label_probs = "LOW-VOL TREND", 1.0, {"LOW-VOL TREND": 1.0}
-        
-        # Regime Hysteresis (Debouncing)
-        if symbol not in _OFFICIAL_REGIME:
-            _OFFICIAL_REGIME[symbol] = raw_wasser_state
-            
-        _WASSERSTEIN_HISTORY[symbol].append(raw_wasser_state)
-        if len(_WASSERSTEIN_HISTORY[symbol]) > 3:
-            _WASSERSTEIN_HISTORY[symbol].pop(0)
-            
-        if len(_WASSERSTEIN_HISTORY[symbol]) == 3 and all(s == raw_wasser_state for s in _WASSERSTEIN_HISTORY[symbol]):
-            _OFFICIAL_REGIME[symbol] = raw_wasser_state
-            
-        wasserstein_state = _OFFICIAL_REGIME[symbol]
-        
-        regime_state = wasserstein_state
-        adjusted_conviction = None
-        # Cross-verify Crisis with actual market panic metrics
-        if regime_state == "CRISIS_TAIL":
-            if df_h1 is not None and len(df_h1) >= 20:
-                h_high = df_h1['high'].values
-                h_low = df_h1['low'].values
-                h_close = df_h1['close'].values
-                h_vol = df_h1['tick_volume'].values if 'tick_volume' in df_h1.columns else df_h1['volume'].values
-                
-                tr_list = []
-                for i in range(1, len(df_h1)):
-                    tr = max(h_high[i] - h_low[i], abs(h_high[i] - h_close[i-1]), abs(h_low[i] - h_close[i-1]))
-                    tr_list.append(tr)
-                
-                trailing_20_period_ATR = sum(tr_list[-20:]) / min(len(tr_list), 20) if len(tr_list) > 0 else 0.0010
-                current_ATR = tr_list[-1] if len(tr_list) > 0 else 0.0010
-                
-                current_volume = float(h_vol[-1])
-                trailing_20_period_volume = float(np.mean(h_vol[-20:]))
-                
-                import sentinel_config
-                is_crypto_or_index = symbol.upper() in getattr(sentinel_config, 'CRYPTO_BASE_SYMBOLS', []) or any(ind in symbol.upper() for ind in ["SP500", "NAS100", "US30", "GER40", "HK50", "US2000", "FRA40"])
-                if not is_crypto_or_index and (current_ATR < trailing_20_period_ATR or current_volume < trailing_20_period_volume):
-                    # This is not a crisis; it is a liquidity vacuum/dead zone.
-                    regime_state = "MARKET_CLOSED_OR_STAGNANT"
-                    adjusted_conviction = 0.0
-                    logging.warning(f"[{symbol}] False CRISIS_TAIL detected (Low Vol/Vol). Downgrading to STAGNANT.")
-        wasserstein_state = regime_state
-        
-        atr = utils.calculate_atr(df_h1) if df_h1 is not None else 0.0010
-        logging.info(f"[HMM] {symbol}: Raw={raw_wasser_state} -> Official={wasserstein_state} (p={wasser_prob:.3f}) | ATR(H1)={atr:.5f}")
+        # 3. Check Zero-Variance Bypass
+        bypass_triggered, bypass_result = _check_zero_variance_bypass(symbol, df_m15, df_h1, is_this_symbol_starved, m_state)
+        if bypass_triggered:
+            return bypass_result
 
-        _arctic_write(f"{symbol}_wasserstein", pd.DataFrame([{
-            "state": wasserstein_state,
-            "prob": float(wasser_prob),
-            "atr": float(atr),
-            "timestamp": utils.get_utc_epoch(),
-        }]))
+        # 4. Calculate TA Features
+        df_ta = _calculate_ta_features(df_m15)
 
-        # v30.50-CADES HMM Regime Stability & BOCPD Check
-        try:
-            import gitagent_hmm
-            # 1. Group tick sequences into dollar bars
-            df_bars = ticks_to_dollar_bars(df_m15, threshold=500000.0)
-            
-            # 2. Compute OFI and run BOCPD
-            cp_probs = calculate_ofi_and_bocpd(df_bars)
-            
-            if df_ta is not None and 'time' in df_ta.columns:
-                times = pd.to_datetime(df_ta['time'])
-                mask = (times.dt.weekday < 5) & (times.dt.hour >= 7) & (times.dt.hour <= 21)
-                df_active = df_ta[mask]
-                hmm_prices = df_active["close"].values
-            else:
-                hmm_prices = df_ta["close"].values if df_ta is not None else None
-                
-            if hmm_prices is not None and len(hmm_prices) >= 60:
-                _, _, hmm_label_probs = gitagent_hmm.get_current_state(hmm_prices, lookback=200, cp_probs=cp_probs)
-                cond_num = hmm_label_probs.get("regime_condition_number", 1.0)
-            else:
-                cond_num = 1.0
-        except Exception as hmm_err:
-            logging.error(f"[{symbol}] HMM regime stability check failed: {hmm_err}")
-            cond_num = 1.0
-            
-        _arctic_write(f"{symbol}_regime_metrics", pd.DataFrame([{
-            "regime_condition_number": float(cond_num),
-            "timestamp": utils.get_utc_epoch(),
-        }]))
+        # 5. Apply STL decomposition, optimize Fracdiff & Normalization
+        df_ml, clipped_features_count, data_quality_flag = _apply_stl_fracdiff_normalization(symbol, df_ta, data_quality_flag)
+
+        # 6. Run Feature Engineering (Spectral, FFT, vrs)
+        df_ml, vrs = _run_feature_engineering(symbol, df_ml, df_h1, latest_swing)
+        if df_ml is None and latest_swing is None:
+            return None
+
+        # 7. Validate ML Data
+        if not _validate_ml_data(symbol, df_ml, latest_swing):
+            return None
+
+        # 8. Calculate Wasserstein Regime & Debounce
+        wasserstein_state, wasser_prob, label_probs, adjusted_conviction, atr = _calculate_wasserstein_regime(symbol, df_ml, df_h1)
+
+        # 9. Check HMM Regime Stability & BOCPD
+        _check_hmm_regime_stability(symbol, df_m15, df_ta)
 
         return {
             "df_ml": df_ml,
